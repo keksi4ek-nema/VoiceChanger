@@ -75,8 +75,8 @@ pub fn run_mic_watchdog_mode(root_dir: &Path, parent_pid: u32, restore_id: &str,
     // Блокирующее ожидание ядра ОС до момента выхода родительского процесса (INFINITE = u32::MAX)
     win32::wait_for_pid_exit(parent_pid, u32::MAX);
 
-    // Небольшая пауза 80 мс, чтобы штатный on_exit успел завершиться, если выход был нормальным
-    thread::sleep(Duration::from_millis(80));
+    // Небольшая пауза 140 мс, чтобы штатный on_exit успел освободить WASAPI и вернуть микрофон
+    thread::sleep(Duration::from_millis(140));
 
     // Читаем актуальный ID физического микрофона (если пользователь переключил микрофон во время сессии)
     let dynamic_id = fs::read_to_string(root_dir.join("config").join("watchdog_restore.txt"))
@@ -85,33 +85,44 @@ pub fn run_mic_watchdog_mode(root_dir: &Path, parent_pid: u32, restore_id: &str,
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| restore_id.to_string());
 
-    let cur_default = vc_core::get_default_capture_id();
-    let needs_restore = match cur_default.as_deref() {
-        Some(cur) => cur == cable_id || cur != dynamic_id,
-        None => true,
-    };
+    let cur_console = vc_core::get_default_capture_id();
+    let cur_comm = vc_core::get_default_communications_capture_id();
+    let cable_still_default = vc_core::is_virtual_cable_default_capture()
+        || cur_console.as_deref() == Some(cable_id)
+        || cur_comm.as_deref() == Some(cable_id);
 
-    if needs_restore && !dynamic_id.trim().is_empty() {
+    if cable_still_default && !dynamic_id.trim().is_empty() {
         let fallback_id = vc_core::pick_real_microphone(Some(&dynamic_id))
             .map(|m| m.id)
             .unwrap_or(dynamic_id);
 
-        match vc_core::set_default_endpoint(&fallback_id) {
-            Ok(()) => {
-                vc_core::log_info(
-                    "watchdog",
-                    "Сторожок автоматически восстановил реальный микрофон Windows по умолчанию.",
-                );
+        for attempt in 0..2 {
+            match vc_core::set_default_endpoint(&fallback_id) {
+                Ok(()) => {
+                    if attempt == 0 {
+                        vc_core::log_info(
+                            "watchdog",
+                            "Сторожок автоматически восстановил реальный микрофон Windows по умолчанию (Console + Communications).",
+                        );
+                    }
+                }
+                Err(e) => {
+                    vc_core::log_error(
+                        "watchdog",
+                        "Сторожку не удалось восстановить микрофон Windows",
+                        Some(e),
+                    );
+                }
             }
-            Err(e) => {
-                vc_core::log_error(
-                    "watchdog",
-                    "Сторожку не удалось восстановить микрофон Windows",
-                    Some(e),
-                );
+            thread::sleep(Duration::from_millis(160));
+            if !vc_core::is_virtual_cable_default_capture() {
+                break;
             }
         }
     }
+
+    // Дополнительно следим, чтобы наушники/колонки не остались на CABLE Input
+    let _ = vc_core::ensure_real_playback_default();
 }
 
 /// Запускает 1-клик автоустановку VB-Audio Virtual Cable (скачивание + тихая установка).
@@ -517,11 +528,14 @@ try {{
         thread::sleep(Duration::from_millis(500));
     }
 
-    // Возвращаем пользователю его исходные наушники/колонки по умолчанию!
+    // Надёжно возвращаем пользователю его исходные наушники/колонки по умолчанию (Windows 11 PnP может переключать с задержкой)
     if let Some(prev_out) = saved_playback_id {
-        let _ = vc_core::set_default_endpoint(prev_out);
-        thread::sleep(Duration::from_millis(300));
-        let _ = vc_core::set_default_endpoint(prev_out);
+        for _ in 0..3 {
+            let _ = vc_core::set_default_endpoint(prev_out);
+            thread::sleep(Duration::from_millis(450));
+        }
+    } else {
+        let _ = vc_core::ensure_real_playback_default();
     }
 
     if found {

@@ -20,7 +20,8 @@ pub use engine::{AudioMeters, AudioMetersSnapshot, EngineSnapshot, VoiceEngine};
 pub use pool::{ActivePoolRuntime, SlotInfo, ACTIVE_POOL_SIZE};
 pub use processor::{DefaultProcessorFactory, ProcessorFactory, VoiceProcessor};
 pub use wasapi::{
-    explain_wasapi_hr, find_vbcable_endpoints, get_default_capture_id, get_default_render_id,
-    list_capture_devices, list_physical_microphones, list_render_devices, pick_real_microphone,
-    set_default_endpoint, AudioEndpointInfo,
+    ensure_real_playback_default, explain_wasapi_hr, find_vbcable_endpoints,
+    get_default_capture_id, get_default_communications_capture_id, get_default_render_id,
+    is_virtual_cable_default_capture, list_capture_devices, list_physical_microphones,
+    list_render_devices, pick_real_microphone, set_default_endpoint, AudioEndpointInfo,
 };

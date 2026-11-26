@@ -151,6 +151,9 @@ pub struct AppConfig {
     /// URL каталога голосов и дополнений на GitHub (можно изменить на свой форк/репозиторий).
     #[serde(default = "default_catalog_url")]
     pub catalog_url: String,
+    /// Если true — красный крестик (×) сворачивает окно в фон; если false (по умолчанию) — полностью закрывает программу и возвращает обычный микрофон.
+    #[serde(default)]
+    pub minimize_to_tray_on_close: bool,
 }
 
 fn default_audio_backend() -> String {
@@ -177,6 +180,7 @@ impl Default for AppConfig {
             selected_mic_id: None,
             auto_switch_default_mic: true,
             catalog_url: default_catalog_url(),
+            minimize_to_tray_on_close: false,
         }
     }
 }

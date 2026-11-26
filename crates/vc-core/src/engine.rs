@@ -187,6 +187,7 @@ enum EngineCommand {
         mic_id: Option<String>,
         cable_in_id: Option<String>,
     },
+    StopStreams(Sender<()>),
     Shutdown,
 }
 
@@ -402,6 +403,18 @@ impl VoiceEngine {
                                     meters_worker.wasapi_connected.store(false, Ordering::Relaxed);
                                 }
                             }
+                            EngineCommand::StopStreams(reply) => {
+                                target_mic_id = None;
+                                target_cable_id = None;
+                                #[cfg(windows)]
+                                {
+                                    cap_stream = None;
+                                    ren_stream = None;
+                                }
+                                need_reopen = false;
+                                meters_worker.wasapi_connected.store(false, Ordering::Relaxed);
+                                let _ = reply.send(());
+                            }
                             EngineCommand::Shutdown => {
                                 should_exit = true;
                                 break;
@@ -480,8 +493,8 @@ impl VoiceEngine {
                                         0.18 * in_db + 0.82 * smooth_in_db
                                     };
 
+                                    noise_gate.process(&mut buf, 48_000, 1);
                                     if let Some(active) = pool.active_loaded_slot_mut() {
-                                        noise_gate.process(&mut buf, 48_000, 1);
                                         active.processor.process(&mut buf, 48_000, 1);
                                         limiter.process(&mut buf, active.profile.gain_db);
                                     }
@@ -816,6 +829,9 @@ impl VoiceEngine {
                                 );
                             }
                             EngineCommand::ReconfigureWasapi { .. } => {}
+                            EngineCommand::StopStreams(reply) => {
+                                let _ = reply.send(());
+                            }
                             EngineCommand::Shutdown => {
                                 should_exit = true;
                                 break;
@@ -916,6 +932,15 @@ impl VoiceEngine {
             mic_id,
             cable_in_id,
         });
+    }
+
+    /// Синхронно останавливает и освобождает потоки WASAPI (микрофон и CABLE Input)
+    /// перед возвратом системного микрофона по умолчанию при выходе или отключении.
+    pub fn stop_streams(&self) {
+        let (tx, rx) = mpsc::channel();
+        if self.cmd_tx.send(EngineCommand::StopStreams(tx)).is_ok() {
+            let _ = rx.recv_timeout(Duration::from_millis(500));
+        }
     }
 
     pub fn trigger_voice_mod_next(&self) -> usize {

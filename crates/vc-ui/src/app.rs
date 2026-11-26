@@ -360,6 +360,15 @@ impl VoiceChangeApp {
     /// Подключает прямой WASAPI-маршрут (физический микрофон -> CABLE Input),
     /// переключает микрофон Windows по умолчанию на CABLE Output и запускает фоновый сторожок.
     fn activate_virtual_cable_routing(&mut self, show_notice: bool) {
+        if let Some(restored_out) = vc_core::ensure_real_playback_default() {
+            vc_core::log_info(
+                "wasapi",
+                format!(
+                    "Наушники/вывод звука были на CABLE Input — автоматически возвращено «{}».",
+                    restored_out
+                ),
+            );
+        }
         self.physical_mics = vc_core::list_physical_microphones();
         self.cable_endpoints = vc_core::find_vbcable_endpoints();
 
@@ -421,25 +430,48 @@ impl VoiceChangeApp {
         }
     }
 
-    /// Штатный возврат физического микрофона по умолчанию при выходе или перезапуске.
-    fn restore_real_mic_default(&mut self) {
-        if !self.default_mic_switched {
+    /// Надёжный возврат физического микрофона по умолчанию (Console + Multimedia + Communications).
+    /// Срабатывает всегда, если `force == true`, если мы переключали микрофон, ИЛИ если CABLE Output
+    /// сейчас стоит устройством записи по умолчанию в Windows (включая роль связи для Discord).
+    fn restore_real_mic_default(&mut self, force: bool) {
+        let cable_is_default = vc_core::is_virtual_cable_default_capture();
+        if !force && !self.default_mic_switched && !cable_is_default {
             return;
         }
         if let Some(real_mic) =
             vc_core::pick_real_microphone(self.configs.app.selected_mic_id.as_deref())
         {
-            if let Ok(()) = vc_core::set_default_endpoint(&real_mic.id) {
-                self.default_mic_switched = false;
-                vc_core::log_info(
-                    "wasapi",
-                    format!(
-                        "Реальный микрофон «{}» возвращён устройством записи по умолчанию.",
-                        real_mic.name
-                    ),
-                );
+            for attempt in 0..2 {
+                if vc_core::set_default_endpoint(&real_mic.id).is_ok() {
+                    self.default_mic_switched = false;
+                    if attempt == 0 {
+                        vc_core::log_info(
+                            "wasapi",
+                            format!(
+                                "Реальный микрофон «{}» возвращён устройством записи по умолчанию (Console + Communications).",
+                                real_mic.name
+                            ),
+                        );
+                    }
+                }
+                if !vc_core::is_virtual_cable_default_capture() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(90));
             }
         }
+        let _ = vc_core::ensure_real_playback_default();
+    }
+
+    /// Полная чистая остановка аудио и возврат реального микрофона перед закрытием/перезапуском.
+    fn prepare_clean_audio_shutdown(&mut self) {
+        self.stop_self_monitor();
+        self.stop_studio_audio();
+        // Сначала синхронно закрываем WASAPI-потоки на физическом микрофоне и CABLE Input,
+        // чтобы Windows и Discord сразу чисто подхватили реальный микрофон без задержки и сбоев!
+        self.engine.stop_streams();
+        std::thread::sleep(Duration::from_millis(45));
+        self.restore_real_mic_default(true);
     }
 
     fn start_vbcable_auto_install(&mut self) {
@@ -470,9 +502,7 @@ impl VoiceChangeApp {
 
     fn restart_app(&mut self, ctx: &egui::Context) {
         self.save_app_logged();
-        self.stop_self_monitor();
-        self.stop_studio_audio();
-        self.restore_real_mic_default();
+        self.prepare_clean_audio_shutdown();
 
         let Ok(exe) = std::env::current_exe() else {
             self.notify("Не удалось определить путь к программе для перезапуска.", STATUS_ERR);
@@ -1256,9 +1286,7 @@ impl VoiceChangeApp {
                     win32::focus_window_main_thread(h);
                 }
                 TrayUiEvent::QuitRequested => {
-                    self.stop_self_monitor();
-                    self.stop_studio_audio();
-                    self.restore_real_mic_default();
+                    self.prepare_clean_audio_shutdown();
                     self.allow_quit.store(true, Ordering::Release);
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
@@ -1560,16 +1588,41 @@ impl VoiceChangeApp {
                 }
 
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
+                    let quit_btn = egui::Button::new(
+                        egui::RichText::new("Выйти")
+                            .size(14.0)
+                            .color(STATUS_ERR),
+                    )
+                    .fill(Color32::from_rgba_unmultiplied(248, 113, 113, 18))
+                    .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(248, 113, 113, 120)))
+                    .rounding(Rounding::same(10.0))
+                    .min_size(egui::vec2(ui.available_width(), 36.0));
+                    if ui
+                        .add(quit_btn)
+                        .on_hover_text("Полностью закрыть программу и вернуть обычный микрофон Windows")
+                        .clicked()
+                    {
+                        self.allow_quit.store(true, Ordering::Release);
+                        self.prepare_clean_audio_shutdown();
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+
+                    ui.add_space(6.0);
+
                     let hide_btn = egui::Button::new(
-                        egui::RichText::new("Свернуть")
+                        egui::RichText::new("Свернуть в фон")
                             .size(14.0)
                             .color(TEXT_PRIMARY),
                     )
                     .fill(BG_CARD_ELEVATED)
                     .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
                     .rounding(Rounding::same(10.0))
-                    .min_size(egui::vec2(ui.available_width(), 38.0));
-                    if ui.add(hide_btn).clicked() {
+                    .min_size(egui::vec2(ui.available_width(), 36.0));
+                    if ui
+                        .add(hide_btn)
+                        .on_hover_text("Скрыть окно в панель управления (голос и быстрые клавиши продолжат работать)")
+                        .clicked()
+                    {
                         self.hide_to_tray();
                     }
 
@@ -1924,8 +1977,8 @@ impl VoiceChangeApp {
                                     "VoIceChange автоматически подключается как основной микрофон Windows, а при закрытии возвращает ваш обычный микрофон.".to_string(),
                                 ),
                                 (
-                                    "2. Совет для чистого звучания",
-                                    "Голос работает плавно и непрерывно в любых играх и голосовых чатах. В Discord для максимально чистого тембра лучше выбрать профиль ввода «Студия».".to_string(),
+                                    "2. Настройки Discord и игр",
+                                    "В Discord оставьте стандартный профиль ввода (с включённым шумоподавлением Krisp / «Голосовая изоляция») — ничего отключать не нужно. При закрытии VoIceChange ваш обычный микрофон вернётся автоматически.".to_string(),
                                 ),
                                 (
                                     "3. Переключайте голос на ходу",
@@ -5752,16 +5805,36 @@ impl VoiceChangeApp {
                 if self.configs.app.auto_switch_default_mic {
                     self.activate_virtual_cable_routing(true);
                 } else {
-                    self.restore_real_mic_default();
+                    self.restore_real_mic_default(true);
                 }
             }
             ui.label(
                 egui::RichText::new(
-                    "Совет: в играх, Discord и Telegram выберите микрофон «По умолчанию» — голос заработает автоматически.",
+                    "Совет: в играх, Discord и Telegram выберите микрофон «По умолчанию» (шумоподавление Krisp можно оставить включённым). При закрытии программы обычный микрофон возвращается сразу.",
                 )
                 .size(12.5)
                 .color(TEXT_MUTED),
             );
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .checkbox(
+                        &mut self.configs.app.minimize_to_tray_on_close,
+                        "При нажатии на крестик (×) сворачивать в фон вместо выхода",
+                    )
+                    .changed()
+                {
+                    self.save_app_logged();
+                }
+                if ui
+                    .button("Вернуть обычный микрофон")
+                    .on_hover_text("Принудительно вернуть ваш физический микрофон по умолчанию в Windows")
+                    .clicked()
+                {
+                    self.restore_real_mic_default(true);
+                    self.notify("Ваш обычный микрофон возвращён по умолчанию в Windows!", STATUS_OK);
+                }
+            });
 
             ui.add_space(12.0);
             ui.separator();
@@ -6630,7 +6703,7 @@ impl VoiceChangeApp {
             self.pick_and_install_vbcable_manual();
         }
         if click_restore {
-            self.restore_real_mic_default();
+            self.restore_real_mic_default(true);
             self.notify("Реальный микрофон возвращён по умолчанию в Windows.", STATUS_OK);
         }
     }
@@ -6651,13 +6724,17 @@ impl eframe::App for VoiceChangeApp {
 
         self.poll_background_events(ctx);
 
-        // Красный крестик (X) сворачивает окно в системный трей!
-        // Полный выход — только через ПКМ в трее -> «Выйти» (или кнопку «Перезапустить»).
+        // По умолчанию красный крестик (×) полностью закрывает приложение и возвращает обычный микрофон.
+        // Сворачивание в фон по крестику включается отдельной галочкой в «Настройках» (или кнопкой «Свернуть в фон»).
         if ctx.input(|i| i.viewport().close_requested()) && !self.allow_quit.load(Ordering::Acquire)
         {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.hide_to_tray();
-            return;
+            if self.configs.app.minimize_to_tray_on_close {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.hide_to_tray();
+                return;
+            }
+            self.allow_quit.store(true, Ordering::Release);
+            self.prepare_clean_audio_shutdown();
         }
 
         self.render_sidebar(ctx);
@@ -6714,9 +6791,7 @@ impl eframe::App for VoiceChangeApp {
         if let Some(h) = self.flight_worker.take() {
             let _ = h.join();
         }
-        self.stop_self_monitor();
-        self.stop_studio_audio();
-        self.restore_real_mic_default();
+        self.prepare_clean_audio_shutdown();
         self.tray_service.shutdown();
     }
 }

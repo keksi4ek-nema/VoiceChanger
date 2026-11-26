@@ -413,16 +413,24 @@ mod win_impl {
         (id, name)
     }
 
-    unsafe fn get_default_id_for_flow(enumerator: *mut c_void, flow: u32) -> Option<String> {
+    unsafe fn get_default_id_for_flow_role(
+        enumerator: *mut c_void,
+        flow: u32,
+        role: u32,
+    ) -> Option<String> {
         let evtbl = *(enumerator as *const *const IMMDeviceEnumeratorVtbl);
         let mut def_dev: *mut c_void = ptr::null_mut();
-        let hr = ((*evtbl).get_default_audio_endpoint)(enumerator, flow, E_CONSOLE, &mut def_dev);
+        let hr = ((*evtbl).get_default_audio_endpoint)(enumerator, flow, role, &mut def_dev);
         if hr < 0 || def_dev.is_null() {
             return None;
         }
         let (id, _) = device_id_and_name(def_dev);
         com_release(def_dev);
         if id.is_empty() { None } else { Some(id) }
+    }
+
+    unsafe fn get_default_id_for_flow(enumerator: *mut c_void, flow: u32) -> Option<String> {
+        get_default_id_for_flow_role(enumerator, flow, E_CONSOLE)
     }
 
     fn list_endpoints_for_flow(flow: u32) -> Vec<AudioEndpointInfo> {
@@ -479,7 +487,17 @@ mod win_impl {
         let _com = ComGuard::init();
         unsafe {
             let enumerator = create_enumerator().ok()?;
-            let id = get_default_id_for_flow(enumerator, E_CAPTURE);
+            let id = get_default_id_for_flow_role(enumerator, E_CAPTURE, E_CONSOLE);
+            com_release(enumerator);
+            id
+        }
+    }
+
+    pub fn get_default_communications_capture_id() -> Option<String> {
+        let _com = ComGuard::init();
+        unsafe {
+            let enumerator = create_enumerator().ok()?;
+            let id = get_default_id_for_flow_role(enumerator, E_CAPTURE, E_COMMUNICATIONS);
             com_release(enumerator);
             id
         }
@@ -489,7 +507,17 @@ mod win_impl {
         let _com = ComGuard::init();
         unsafe {
             let enumerator = create_enumerator().ok()?;
-            let id = get_default_id_for_flow(enumerator, E_RENDER);
+            let id = get_default_id_for_flow_role(enumerator, E_RENDER, E_CONSOLE);
+            com_release(enumerator);
+            id
+        }
+    }
+
+    pub fn get_default_communications_render_id() -> Option<String> {
+        let _com = ComGuard::init();
+        unsafe {
+            let enumerator = create_enumerator().ok()?;
+            let id = get_default_id_for_flow_role(enumerator, E_RENDER, E_COMMUNICATIONS);
             com_release(enumerator);
             id
         }
@@ -781,9 +809,9 @@ mod win_impl {
                     ));
                 }
 
-                // Предзаполняем 25 мс тишины (1200 сэмплов) — держит CABLE Input в идеальной зоне 20..30 мс
+                // Предзаполняем 10 мс тишины (480 сэмплов) — минимальная задержка при стабильной работе CABLE Input
                 let rvtbl = *(render as *const *const IAudioRenderClientVtbl);
-                let prefill = 1200u32.min(buffer_frames / 2);
+                let prefill = 480u32.min(buffer_frames / 2);
                 let mut dst_ptr: *mut u8 = ptr::null_mut();
                 if ((*rvtbl).get_buffer)(render, prefill, &mut dst_ptr) >= 0 && !dst_ptr.is_null() {
                     let byte_len = (prefill as usize) * if is_float { 4 } else { 2 };
@@ -843,17 +871,17 @@ mod win_impl {
             let in_len = samples.len();
             let mut drift_events = 0usize;
 
-            // Целевое окно наполнения: 14..36 мс (672..1728 фреймов @ 48 кГц)
-            let desired_len = if pad > 2160 && in_len >= 96 {
+            // Целевое окно наполнения: 7..20 мс (336..960 фреймов @ 48 кГц) — вдвое ниже задержка без щелчков
+            let desired_len = if pad > 1344 && in_len >= 96 {
                 drift_events = 1;
                 in_len - 8
-            } else if pad > 1728 && in_len >= 96 {
+            } else if pad > 960 && in_len >= 96 {
                 drift_events = 1;
                 in_len - 4
-            } else if pad < 384 && in_len >= 96 {
+            } else if pad < 192 && in_len >= 96 {
                 drift_events = 1;
                 in_len + 12
-            } else if pad < 672 && in_len >= 96 {
+            } else if pad < 336 && in_len >= 96 {
                 drift_events = 1;
                 in_len + 4
             } else {
@@ -939,8 +967,9 @@ mod win_impl {
 
 #[cfg(windows)]
 pub use win_impl::{
-    get_default_capture_id, get_default_render_id, list_capture_devices, list_render_devices,
-    set_default_endpoint, WasapiCapture, WasapiRender,
+    get_default_capture_id, get_default_communications_capture_id,
+    get_default_communications_render_id, get_default_render_id, list_capture_devices,
+    list_render_devices, set_default_endpoint, WasapiCapture, WasapiRender,
 };
 
 #[cfg(not(windows))]
@@ -950,7 +979,11 @@ pub fn list_render_devices() -> Vec<AudioEndpointInfo> { Vec::new() }
 #[cfg(not(windows))]
 pub fn get_default_capture_id() -> Option<String> { None }
 #[cfg(not(windows))]
+pub fn get_default_communications_capture_id() -> Option<String> { None }
+#[cfg(not(windows))]
 pub fn get_default_render_id() -> Option<String> { None }
+#[cfg(not(windows))]
+pub fn get_default_communications_render_id() -> Option<String> { None }
 #[cfg(not(windows))]
 pub fn set_default_endpoint(_device_id: &str) -> Result<(), String> {
     Err("Поддерживается только на Windows".to_string())
@@ -1001,4 +1034,39 @@ pub fn pick_real_microphone(saved_id: Option<&str>) -> Option<AudioEndpointInfo>
         .find(|m| m.is_default)
         .or_else(|| mics.first())
         .cloned()
+}
+
+/// Возвращает `true`, если виртуальный кабель (CABLE Output) сейчас стоит микрофоном по умолчанию
+/// хотя бы в одной из ролей Windows (`Console` или `Communications`, которую использует Discord).
+pub fn is_virtual_cable_default_capture() -> bool {
+    let captures = list_capture_devices();
+    let def_console = get_default_capture_id();
+    let def_comm = get_default_communications_capture_id();
+    captures.iter().any(|d| {
+        d.is_virtual_cable
+            && (def_console.as_deref() == Some(d.id.as_str())
+                || def_comm.as_deref() == Some(d.id.as_str()))
+    })
+}
+
+/// Проверяет, не осталось ли устройство вывода (наушники/колонки) случайно на `CABLE Input`
+/// после установки VB-Cable, и если да — автоматически возвращает реальные наушники/динамики.
+pub fn ensure_real_playback_default() -> Option<String> {
+    let renders = list_render_devices();
+    let def_console = get_default_render_id();
+    let def_comm = get_default_communications_render_id();
+    let playback_is_cable = renders.iter().any(|d| {
+        d.is_virtual_cable
+            && (def_console.as_deref() == Some(d.id.as_str())
+                || def_comm.as_deref() == Some(d.id.as_str()))
+    });
+    if !playback_is_cable {
+        return None;
+    }
+    let real_out = renders.into_iter().find(|d| !d.is_virtual_cable)?;
+    if set_default_endpoint(&real_out.id).is_ok() {
+        Some(real_out.name)
+    } else {
+        None
+    }
 }
