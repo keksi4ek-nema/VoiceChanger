@@ -13,6 +13,17 @@ $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 [System.Windows.Forms.Application]::EnableVisualStyles()
+[System.Windows.Forms.Application]::SetUnhandledExceptionMode([System.Windows.Forms.UnhandledExceptionMode]::CatchException)
+[System.Windows.Forms.Application]::add_ThreadException({
+    param($s, $e)
+    $exMsg = if ($e -and $e.Exception) { $e.Exception.Message } else { "Неизвестная ошибка" }
+    [System.Windows.Forms.MessageBox]::Show(
+        "Не удалось выполнить действие:`r`n`r`n$exMsg",
+        "VoIceChange Manager",
+        [System.Windows.Forms.MessageBoxButtons]::OK,
+        [System.Windows.Forms.MessageBoxIcon]::Warning
+    ) | Out-Null
+})
 
 # Отдельный AppUserModelID, чтобы Windows показывала нашу иконку установки на панели задач, а не значок PowerShell
 if (-not ([System.Management.Automation.PSTypeName]'VcShellAppId').Type) {
@@ -465,14 +476,16 @@ $BtnBrowse.Size = New-Object System.Drawing.Size(110, 30)
 $Page3.Controls.Add($BtnBrowse)
 
 $BtnBrowse.Add_Click({
-    $dlg = New-Object System.Windows.Forms.FolderBrowserDialog
-    $dlg.Description = "Выберите папку для установки $AppName"
-    $dlg.SelectedPath = $TxtInstallDir.Text
-    if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
-        $sel = $dlg.SelectedPath.TrimEnd("\")
-        if (-not $sel.EndsWith("VoIceChange")) { $sel = Join-Path $sel "VoIceChange" }
-        $TxtInstallDir.Text = $sel
-    }
+    try {
+        $dlg = New-Object System.Windows.Forms.FolderBrowserDialog
+        $dlg.Description = "Выберите папку для установки $AppName"
+        $dlg.SelectedPath = $TxtInstallDir.Text
+        if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+            $sel = $dlg.SelectedPath.TrimEnd("\")
+            if (-not $sel.EndsWith("VoIceChange")) { $sel = Join-Path $sel "VoIceChange" }
+            $TxtInstallDir.Text = $sel
+        }
+    } catch {}
 })
 
 $CompCard = New-Object System.Windows.Forms.Panel
@@ -820,7 +833,7 @@ $LinkVb.Size = New-Object System.Drawing.Size(652, 26)
 $LinkVb.Font = $FontSmall
 $LinkVb.LinkColor = $ColAccent
 $LinkVb.Text = "Открыть официальный сайт VB-Audio Virtual Cable (vb-audio.com/Cable)"
-$LinkVb.Add_LinkClicked({ Start-Process "https://vb-audio.com/Cable/" })
+$LinkVb.Add_LinkClicked({ try { Start-Process "https://vb-audio.com/Cable/" } catch {} })
 $DoneCard.Controls.Add($LinkVb)
 
 $ChkLaunch = New-Object System.Windows.Forms.CheckBox
@@ -1285,6 +1298,12 @@ function Run-ActualInstall() {
         }
         if ($script:CancelRequested) { $script:IsInstalling = $false; Invoke-InstallRollback; return }
 
+        # Снимаем метку загрузки из интернета (Zone.Identifier / Mark of the Web) с установленных файлов,
+        # чтобы Windows 11 SmartScreen не блокировал повторно уже установленный vc-ui.exe, DLL и Uninstall.exe
+        try {
+            Get-ChildItem -Path $dst -Recurse -File -ErrorAction SilentlyContinue | Unblock-File -ErrorAction SilentlyContinue
+        } catch {}
+
         Add-InstallLog "Готово! Файлы программы успешно установлены." 100
         $script:IsInstalling = $false
         Start-Sleep -Milliseconds 350
@@ -1416,19 +1435,45 @@ $BtnBack.Add_Click({
 })
 
 $BtnNext.Add_Click({
-    if ($script:CurrentStep -eq 0) {
-        Run-PreInstallUninstall
-    } elseif ($script:CurrentStep -lt 4) {
-        Set-Step ($script:CurrentStep + 1)
-    } elseif ($script:CurrentStep -eq 5) {
-        if ($script:ActiveRecIdx -ge 0) { Stop-CurrentPhraseRecording }
-        Set-Step 6
-    } elseif ($script:CurrentStep -eq 6) {
-        $script:AllowDirectClose = $true
-        if ($ChkLaunch.Checked -and (Test-Path $script:InstalledExePath)) {
-            Start-Process -FilePath $script:InstalledExePath -WorkingDirectory $script:InstalledDir
+    try {
+        if ($script:CurrentStep -eq 0) {
+            Run-PreInstallUninstall
+        } elseif ($script:CurrentStep -lt 4) {
+            Set-Step ($script:CurrentStep + 1)
+        } elseif ($script:CurrentStep -eq 5) {
+            if ($script:ActiveRecIdx -ge 0) { Stop-CurrentPhraseRecording }
+            Set-Step 6
+        } elseif ($script:CurrentStep -eq 6) {
+            $script:AllowDirectClose = $true
+            if ($ChkLaunch.Checked -and (Test-Path $script:InstalledExePath)) {
+                try {
+                    try { Unblock-File -Path $script:InstalledExePath -ErrorAction SilentlyContinue } catch {}
+                    Start-Process -FilePath $script:InstalledExePath -WorkingDirectory $script:InstalledDir -ErrorAction Stop
+                } catch {
+                    $errText = $_.Exception.Message
+                    $isCancelled = ($errText -match "отменена пользователем") -or ($errText -match "canceled by the user") -or ($errText -match "1223")
+                    $hint = if ($isCancelled) {
+                        "Запуск VoIceChange был отменён или остановлен защитой Windows (SmartScreen).`r`n`r`nПриложение уже установлено — вы можете запустить его с Рабочего стола или из меню «Пуск». Если появится окно защиты Windows, нажмите «Подробнее» → «Выполнить в любом случае»."
+                    } else {
+                        "Приложение установлено, но не удалось запустить его автоматически:`r`n$errText`r`n`r`nВы можете открыть VoIceChange с Рабочего стола или из меню «Пуск»."
+                    }
+                    [System.Windows.Forms.MessageBox]::Show(
+                        $hint,
+                        "VoIceChange Manager",
+                        [System.Windows.Forms.MessageBoxButtons]::OK,
+                        [System.Windows.Forms.MessageBoxIcon]::Information
+                    ) | Out-Null
+                }
+            }
+            $Form.Close()
         }
-        $Form.Close()
+    } catch {
+        [System.Windows.Forms.MessageBox]::Show(
+            "Произошла ошибка:`r`n$($_.Exception.Message)",
+            "Ошибка установки $AppName",
+            [System.Windows.Forms.MessageBoxButtons]::OK,
+            [System.Windows.Forms.MessageBoxIcon]::Error
+        ) | Out-Null
     }
 })
 

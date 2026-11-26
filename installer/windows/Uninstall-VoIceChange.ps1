@@ -14,6 +14,17 @@ $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 [System.Windows.Forms.Application]::EnableVisualStyles()
+[System.Windows.Forms.Application]::SetUnhandledExceptionMode([System.Windows.Forms.UnhandledExceptionMode]::CatchException)
+[System.Windows.Forms.Application]::add_ThreadException({
+    param($s, $e)
+    $exMsg = if ($e -and $e.Exception) { $e.Exception.Message } else { "Неизвестная ошибка" }
+    [System.Windows.Forms.MessageBox]::Show(
+        "Не удалось выполнить действие:`r`n`r`n$exMsg",
+        "VoIceChange Manager",
+        [System.Windows.Forms.MessageBoxButtons]::OK,
+        [System.Windows.Forms.MessageBoxIcon]::Warning
+    ) | Out-Null
+})
 
 # Отдельный AppUserModelID, чтобы Windows показывала нашу иконку удаления на панели задач, а не значок PowerShell
 if (-not ([System.Management.Automation.PSTypeName]'VcShellAppId').Type) {
