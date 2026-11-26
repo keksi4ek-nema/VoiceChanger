@@ -1,0 +1,9 @@
+[package]
+name = "apo-testhost"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+apo-ipc = { path = "../apo-ipc" }
+windows = { workspace = true }
+windows-core = { workspace = true }

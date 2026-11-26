@@ -1,0 +1,2309 @@
+use std::collections::{HashMap, VecDeque};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::Instant;
+
+use ort::session::Session;
+use ort::value::Tensor;
+use serde::Deserialize;
+use vc_core::{
+    DefaultProcessorFactory, ProcessorFactory, RvcGlobalConfig, VoiceEngineConfig, VoiceProcessor,
+    VoiceProfile,
+};
+
+use crate::audio::{resample_mono, HighPass80Hz, SolaStitcher};
+use crate::mel::{estimate_f0_yin, shift_and_quantize_f0, RmvpeMelExtractor};
+use crate::session::{build_ort_session, FastNormalRng};
+use crate::vcidx::VcIndex;
+
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetCurrentThread() -> isize;
+    fn SetThreadPriority(hThread: isize, nPriority: i32) -> i32;
+}
+
+#[inline]
+fn set_worker_above_normal_priority() {
+    #[cfg(windows)]
+    unsafe {
+        // THREAD_PRIORITY_ABOVE_NORMAL (1): защищает RVC от голодания под нагрузкой CS2/игр
+        SetThreadPriority(GetCurrentThread(), 1);
+    }
+}
+
+/// Живая телеметрия 2-ступенчатого конвейера RVC для отображения в GUI.
+#[derive(Debug, Clone, Default)]
+pub struct RvcLiveStats {
+    pub active_voice: String,
+    pub stage1_ms: f32,
+    pub vec_ms: f32,
+    pub f0_ms: f32,
+    pub index_ms: f32,
+    pub stage2_ms: f32,
+    pub e2e_ms: f32,
+    pub fifo_ms: f32,
+    pub target_fifo_ms: f32,
+    pub pipe_rtf: f32,
+    pub block_ms: u32,
+    pub underruns: u64,
+    pub chunks_processed: u64,
+    pub vec_backend: String,
+    pub f0_backend: String,
+    pub gen_backend: String,
+}
+
+/// Параметры нейросети RVC, изменяемые в реальном времени без перезагрузки модели.
+/// Используются в Тестовой студии (30 сек) для мгновенной настройки голоса на лету.
+pub struct RvcLiveParams {
+    pitch_semitones: AtomicI32,
+    index_rate_bits: AtomicU32,
+    protect_bits: AtomicU32,
+    rms_mix_bits: AtomicU32,
+}
+
+impl RvcLiveParams {
+    pub fn new(pitch_semitones: i32, index_rate: f32, protect: f32, rms_mix_rate: f32) -> Self {
+        Self {
+            pitch_semitones: AtomicI32::new(pitch_semitones.clamp(-24, 24)),
+            index_rate_bits: AtomicU32::new(index_rate.clamp(0.0, 1.0).to_bits()),
+            protect_bits: AtomicU32::new(protect.clamp(0.0, 0.5).to_bits()),
+            rms_mix_bits: AtomicU32::new(rms_mix_rate.clamp(0.0, 1.0).to_bits()),
+        }
+    }
+
+    pub fn pitch_semitones(&self) -> i32 {
+        self.pitch_semitones.load(Ordering::Relaxed)
+    }
+
+    pub fn index_rate(&self) -> f32 {
+        f32::from_bits(self.index_rate_bits.load(Ordering::Relaxed))
+    }
+
+    pub fn protect(&self) -> f32 {
+        f32::from_bits(self.protect_bits.load(Ordering::Relaxed))
+    }
+
+    pub fn rms_mix_rate(&self) -> f32 {
+        f32::from_bits(self.rms_mix_bits.load(Ordering::Relaxed))
+    }
+
+    pub fn set_pitch_semitones(&self, v: i32) {
+        self.pitch_semitones.store(v.clamp(-24, 24), Ordering::Relaxed);
+    }
+
+    pub fn set_index_rate(&self, v: f32) {
+        self.index_rate_bits.store(v.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+    }
+
+    pub fn set_protect(&self, v: f32) {
+        self.protect_bits.store(v.clamp(0.0, 0.5).to_bits(), Ordering::Relaxed);
+    }
+
+    pub fn set_rms_mix_rate(&self, v: f32) {
+        self.rms_mix_bits.store(v.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+    }
+}
+
+/// Целевой характер голоса для автоподбора параметров нейросети.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AutoTuneTarget {
+    Auto,
+    DeepMale,
+    MidMale,
+    FemaleHigh,
+    Cartoon,
+}
+
+impl AutoTuneTarget {
+    pub fn label(self) -> &'static str {
+        match self {
+            AutoTuneTarget::Auto => "Авто (сохранить мой тон)",
+            AutoTuneTarget::DeepMale => "Низкий мужской",
+            AutoTuneTarget::MidMale => "Средний мужской",
+            AutoTuneTarget::FemaleHigh => "Женский / высокий",
+            AutoTuneTarget::Cartoon => "Мультяшный / персонаж",
+        }
+    }
+}
+
+/// Акустический анализ записанного тестового образца речи (до 30 сек).
+#[derive(Debug, Clone)]
+pub struct SampleAnalysis {
+    pub duration_sec: f32,
+    pub speech_rms_db: f32,
+    pub noise_floor_db: f32,
+    pub recommended_gate_db: f32,
+    pub median_f0_hz: f32,
+    pub voiced_ratio: f32,
+    pub voiced_excerpt_16k: Vec<f32>,
+}
+
+/// Результат автоподбора параметров для конкретной модели на основе тестовой записи.
+#[derive(Debug, Clone)]
+pub struct AutoTuneResult {
+    pub pitch_semitones: i32,
+    pub index_rate: f32,
+    pub protect: f32,
+    pub rms_mix_rate: f32,
+    pub gain_db: f32,
+    pub recommended_gate_db: f32,
+    pub user_median_f0_hz: f32,
+    pub noise_floor_db: f32,
+    pub quality_score: u8,
+    pub takes_used: usize,
+    pub summary: String,
+}
+
+
+/// Метрики одного прогона RVC-пайплайна (в миллисекундах).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ChunkTimings {
+    pub contentvec_ms: f32,
+    pub f0_ms: f32,
+    pub parallel_enc_f0_ms: f32,
+    pub index_ms: f32,
+    pub stage1_ms: f32,
+    pub generator_ms: f32,
+    pub total_ms: f32,
+    pub frames_100hz: usize,
+    pub out_samples: usize,
+}
+
+/// Подготовленные признаки после Ступени 1 (CPU: ContentVec || F0 + .vcidx).
+pub struct Stage1Features {
+    pub phone: Vec<f32>,
+    pub pitch: Vec<i64>,
+    pub pitchf: Vec<f32>,
+    pub target_frames: usize,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Stage1Timings {
+    pub contentvec_ms: f32,
+    pub f0_ms: f32,
+    pub parallel_enc_f0_ms: f32,
+    pub index_ms: f32,
+    pub stage1_ms: f32,
+}
+
+#[derive(Debug, Deserialize)]
+struct VoiceMetaJson {
+    #[serde(default)]
+    external_har: Option<bool>,
+    #[serde(default)]
+    version: Option<String>,
+    #[serde(default)]
+    phone_dim: Option<usize>,
+    #[serde(default)]
+    has_f0: Option<bool>,
+    #[serde(default)]
+    sample_rate: Option<u32>,
+    #[serde(default)]
+    hop_length: Option<usize>,
+    #[serde(default)]
+    inter_channels: Option<usize>,
+}
+
+/// Вычисляет единую длину скользящего окна (кратную 20 мс) для прогрева и стриминга.
+pub fn compute_window_params(cfg: &RvcGlobalConfig) -> (u32, u32, u32, u32, u32, u32) {
+    let block_ms = cfg.block_ms.clamp(80, 600);
+    let extra_ms = cfg.extra_context_ms.clamp(120, 600);
+    let right_pad_ms = cfg.right_pad_ms.max(20).clamp(16, 80);
+    let sola_fade_ms = cfg.sola_fade_ms.max(20).clamp(16, 40);
+    let sola_search_ms = cfg.sola_search_ms.max(16).clamp(12, 24);
+    let raw_window_ms = extra_ms + block_ms + sola_fade_ms + sola_search_ms + right_pad_ms;
+    let window_ms = ((raw_window_ms + 19) / 20) * 20;
+    (
+        block_ms,
+        extra_ms,
+        right_pad_ms,
+        sola_fade_ms,
+        sola_search_ms,
+        window_ms,
+    )
+}
+
+struct CachedGeneratorEntry {
+    session: Arc<Mutex<Session>>,
+    backend: &'static str,
+    external_har: bool,
+    phone_dim: usize,
+    inter_channels: usize,
+    hop_length: usize,
+    has_f0: bool,
+    model_sample_rate: u32,
+}
+
+/// Предзагруженный голос RVC (генератор ONNX + опциональный индекс `.vcidx`).
+pub struct VoiceModelAsset {
+    pub id: String,
+    pub name: String,
+    pub session: Arc<Mutex<Session>>,
+    pub backend: &'static str,
+    pub index: Option<Arc<VcIndex>>,
+    pub external_har: bool,
+    pub phone_dim: usize,
+    pub inter_channels: usize,
+    pub hop_length: usize,
+    pub has_f0: bool,
+    pub model_sample_rate: u32,
+    pub pitch_semitones: i32,
+    pub index_rate: f32,
+    pub protect: f32,
+    pub live_params: Arc<RvcLiveParams>,
+}
+
+impl VoiceModelAsset {
+    pub fn load(
+        root_dir: &Path,
+        profile: &VoiceProfile,
+        rvc_cfg: &RvcGlobalConfig,
+    ) -> Result<Self, String> {
+        let VoiceEngineConfig::RvcOnnx {
+            model_path,
+            index_path,
+            pitch_semitones,
+            index_rate,
+            protect,
+            sample_rate,
+            version,
+            has_f0,
+        } = &profile.engine
+        else {
+            return Err(format!("Профиль '{}' не является RVC ONNX", profile.id));
+        };
+
+        let onnx_full = resolve_path(root_dir, model_path);
+        let (mut session, backend) = build_ort_session(
+            &onnx_full,
+            rvc_cfg.use_gpu_directml,
+            rvc_cfg.use_fp16,
+            rvc_cfg.gpu_device_id,
+            rvc_cfg.cpu_threads,
+        )?;
+
+        let meta_path = onnx_full.with_extension("meta.json");
+        let meta: Option<VoiceMetaJson> = fs::read_to_string(&meta_path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok());
+
+        let resolved_version = meta
+            .as_ref()
+            .and_then(|m| m.version.clone())
+            .unwrap_or_else(|| version.clone());
+        let phone_dim = meta
+            .as_ref()
+            .and_then(|m| m.phone_dim)
+            .unwrap_or_else(|| if resolved_version == "v1" { 256 } else { 768 });
+        let inter_channels = meta
+            .as_ref()
+            .and_then(|m| m.inter_channels)
+            .unwrap_or(192);
+        let resolved_has_f0 = meta.as_ref().and_then(|m| m.has_f0).unwrap_or(*has_f0);
+        let resolved_sr = meta
+            .as_ref()
+            .and_then(|m| m.sample_rate)
+            .unwrap_or(*sample_rate);
+        let hop_length = meta
+            .as_ref()
+            .and_then(|m| m.hop_length)
+            .unwrap_or((resolved_sr / 100) as usize);
+        let external_har = meta
+            .as_ref()
+            .and_then(|m| m.external_har)
+            .unwrap_or(false);
+
+        let (_, _, _, _, _, window_ms) = compute_window_params(rvc_cfg);
+        let warmup_frames = ((window_ms as usize) / 10).max(20);
+
+        let _ = warmup_generator(
+            &mut session,
+            warmup_frames,
+            phone_dim,
+            inter_channels,
+            hop_length,
+            resolved_has_f0,
+            external_har,
+        );
+
+        let index = if let Some(idx_str) = index_path {
+            if !idx_str.trim().is_empty() && *index_rate > 1e-4 {
+                let idx_full = resolve_path(root_dir, idx_str);
+                match VcIndex::load(&idx_full) {
+                    Ok(vcidx) => {
+                        println!(
+                            "[rvc-engine] Индекс загружен: {} ({} векторов, {} кластеров)",
+                            idx_full.display(),
+                            vcidx.n_vectors(),
+                            vcidx.n_clusters()
+                        );
+                        Some(Arc::new(vcidx))
+                    }
+                    Err(err) => {
+                        eprintln!(
+                            "[rvc-engine] Предупреждение: не удалось загрузить индекс ({}), работаем без него.",
+                            err
+                        );
+                        None
+                    }
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        println!(
+            "[rvc-engine] Голос '{}' загружен ({}, RVC {}, {} Гц, f0={}, external_har={}, warmup_T={})",
+            profile.name, backend, resolved_version, resolved_sr, resolved_has_f0, external_har, warmup_frames
+        );
+
+        Ok(Self {
+            id: profile.id.clone(),
+            name: profile.name.clone(),
+            session: Arc::new(Mutex::new(session)),
+            backend,
+            index,
+            external_har,
+            phone_dim,
+            inter_channels,
+            hop_length,
+            has_f0: resolved_has_f0,
+            model_sample_rate: resolved_sr,
+            pitch_semitones: *pitch_semitones,
+            index_rate: *index_rate,
+            protect: *protect,
+            live_params: Arc::new(RvcLiveParams::new(*pitch_semitones, *index_rate, *protect, 0.65)),
+        })
+    }
+    /// Быстрая загрузка голоса с кэшированием ONNX-сессии DirectML и `.vcidx`:
+    /// повторное включение, переключение шаблона или изменение pitch/index_rate занимает < 1 мс!
+    fn load_with_cache(
+        root_dir: &Path,
+        profile: &VoiceProfile,
+        rvc_cfg: &RvcGlobalConfig,
+        gen_cache: &Mutex<HashMap<PathBuf, Arc<CachedGeneratorEntry>>>,
+        idx_cache: &Mutex<HashMap<PathBuf, Arc<VcIndex>>>,
+    ) -> Result<Self, String> {
+        let VoiceEngineConfig::RvcOnnx {
+            model_path,
+            index_path,
+            pitch_semitones,
+            index_rate,
+            protect,
+            sample_rate,
+            version,
+            has_f0,
+        } = &profile.engine
+        else {
+            return Err(format!("Профиль '{}' не является RVC ONNX", profile.id));
+        };
+
+        let onnx_full = resolve_path(root_dir, model_path);
+        let cached_gen = gen_cache
+            .lock()
+            .ok()
+            .and_then(|g| g.get(&onnx_full).cloned());
+
+        let gen_entry = if let Some(entry) = cached_gen {
+            entry
+        } else {
+            let (mut session, backend) = build_ort_session(
+                &onnx_full,
+                rvc_cfg.use_gpu_directml,
+                rvc_cfg.use_fp16,
+                rvc_cfg.gpu_device_id,
+                rvc_cfg.cpu_threads,
+            )?;
+
+            let meta_path = onnx_full.with_extension("meta.json");
+            let meta: Option<VoiceMetaJson> = fs::read_to_string(&meta_path)
+                .ok()
+                .and_then(|s| serde_json::from_str(&s).ok());
+
+            let resolved_version = meta
+                .as_ref()
+                .and_then(|m| m.version.clone())
+                .unwrap_or_else(|| version.clone());
+            let phone_dim = meta
+                .as_ref()
+                .and_then(|m| m.phone_dim)
+                .unwrap_or_else(|| if resolved_version == "v1" { 256 } else { 768 });
+            let inter_channels = meta
+                .as_ref()
+                .and_then(|m| m.inter_channels)
+                .unwrap_or(192);
+            let resolved_has_f0 = meta.as_ref().and_then(|m| m.has_f0).unwrap_or(*has_f0);
+            let resolved_sr = meta
+                .as_ref()
+                .and_then(|m| m.sample_rate)
+                .unwrap_or(*sample_rate);
+            let hop_length = meta
+                .as_ref()
+                .and_then(|m| m.hop_length)
+                .unwrap_or((resolved_sr / 100) as usize);
+            let external_har = meta
+                .as_ref()
+                .and_then(|m| m.external_har)
+                .unwrap_or(false);
+
+            let (_, _, _, _, _, window_ms) = compute_window_params(rvc_cfg);
+            let warmup_frames = ((window_ms as usize) / 10).max(20);
+
+            let _ = warmup_generator(
+                &mut session,
+                warmup_frames,
+                phone_dim,
+                inter_channels,
+                hop_length,
+                resolved_has_f0,
+                external_har,
+            );
+
+            println!(
+                "[rvc-engine] Голос '{}' загружен в кэш ({}, RVC {}, {} Гц, f0={}, external_har={}, warmup_T={})",
+                profile.name, backend, resolved_version, resolved_sr, resolved_has_f0, external_har, warmup_frames
+            );
+
+            let entry = Arc::new(CachedGeneratorEntry {
+                session: Arc::new(Mutex::new(session)),
+                backend,
+                external_har,
+                phone_dim,
+                inter_channels,
+                hop_length,
+                has_f0: resolved_has_f0,
+                model_sample_rate: resolved_sr,
+            });
+            if let Ok(mut guard) = gen_cache.lock() {
+                guard.insert(onnx_full.clone(), Arc::clone(&entry));
+            }
+            entry
+        };
+
+        let index = if let Some(idx_str) = index_path {
+            if !idx_str.trim().is_empty() && *index_rate > 1e-4 {
+                let idx_full = resolve_path(root_dir, idx_str);
+                let cached_idx = idx_cache
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.get(&idx_full).cloned());
+                if let Some(vcidx) = cached_idx {
+                    Some(vcidx)
+                } else {
+                    match VcIndex::load(&idx_full) {
+                        Ok(vcidx) => {
+                            println!(
+                                "[rvc-engine] Индекс загружен в кэш: {} ({} векторов, {} кластеров)",
+                                idx_full.display(),
+                                vcidx.n_vectors(),
+                                vcidx.n_clusters()
+                            );
+                            let arc_idx = Arc::new(vcidx);
+                            if let Ok(mut guard) = idx_cache.lock() {
+                                guard.insert(idx_full, Arc::clone(&arc_idx));
+                            }
+                            Some(arc_idx)
+                        }
+                        Err(err) => {
+                            eprintln!(
+                                "[rvc-engine] Предупреждение: не удалось загрузить индекс ({}), работаем без него.",
+                                err
+                            );
+                            None
+                        }
+                    }
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        Ok(Self {
+            id: profile.id.clone(),
+            name: profile.name.clone(),
+            session: Arc::clone(&gen_entry.session),
+            backend: gen_entry.backend,
+            index,
+            external_har: gen_entry.external_har,
+            phone_dim: gen_entry.phone_dim,
+            inter_channels: gen_entry.inter_channels,
+            hop_length: gen_entry.hop_length,
+            has_f0: gen_entry.has_f0,
+            model_sample_rate: gen_entry.model_sample_rate,
+            pitch_semitones: *pitch_semitones,
+            index_rate: *index_rate,
+            protect: *protect,
+            live_params: Arc::new(RvcLiveParams::new(*pitch_semitones, *index_rate, *protect, 0.65)),
+        })
+    }
+}
+
+/// Синтезирует вход возбуждения `har` (`[1, T * hop, 1]`) для `GeneratorNSF` на чистом Rust (~0.05 мс).
+pub fn synthesize_external_har(
+    pitchf: &[f32],
+    sr: u32,
+    hop: usize,
+    rng: &mut FastNormalRng,
+) -> Vec<f32> {
+    let total = pitchf.len() * hop;
+    let mut har = vec![0.0f32; total];
+    rng.fill_normal(&mut har);
+
+    let inv_sr = 1.0f64 / (sr.max(8_000) as f64);
+    let two_pi = 2.0f64 * std::f64::consts::PI;
+    let sine_amp = 0.1f32;
+    let noise_std_voiced = 0.003f32;
+    let noise_std_unvoiced = sine_amp / 3.0;
+
+    let mut phase_cycles = 0.0f64;
+    for (t, &f0_hz) in pitchf.iter().enumerate() {
+        let base = t * hop;
+        if f0_hz > 0.0 {
+            let step = (f0_hz as f64) * inv_sr;
+            for i in 0..hop {
+                phase_cycles += step;
+                phase_cycles -= phase_cycles.floor();
+                let sine = (phase_cycles * two_pi).sin() as f32 * sine_amp;
+                let noise = har[base + i] * noise_std_voiced;
+                har[base + i] = sine + noise;
+            }
+        } else {
+            for i in 0..hop {
+                har[base + i] *= noise_std_unvoiced;
+            }
+        }
+    }
+    har
+}
+
+fn warmup_generator(
+    session: &mut Session,
+    t: usize,
+    phone_dim: usize,
+    inter_channels: usize,
+    hop_length: usize,
+    has_f0: bool,
+    external_har: bool,
+) -> Result<(), String> {
+    let phone_t =
+        Tensor::from_array((vec![1i64, t as i64, phone_dim as i64], vec![0.0f32; t * phone_dim]))
+            .map_err(|e| e.to_string())?;
+    let ds_t = Tensor::from_array((vec![1i64], vec![0i64])).map_err(|e| e.to_string())?;
+    let rnd_t = Tensor::from_array((
+        vec![1i64, inter_channels as i64, t as i64],
+        vec![0.0f32; inter_channels * t],
+    ))
+    .map_err(|e| e.to_string())?;
+
+    if has_f0 {
+        let pitch_t =
+            Tensor::from_array((vec![1i64, t as i64], vec![1i64; t])).map_err(|e| e.to_string())?;
+        if external_har {
+            let har_len = t * hop_length;
+            let har_t =
+                Tensor::from_array((vec![1i64, har_len as i64, 1i64], vec![0.0f32; har_len]))
+                    .map_err(|e| e.to_string())?;
+            let _ = session.run(ort::inputs![
+                "phone" => phone_t,
+                "pitch" => pitch_t,
+                "har" => har_t,
+                "ds" => ds_t,
+                "rnd" => rnd_t,
+            ]);
+        } else {
+            let lengths_t =
+                Tensor::from_array((vec![1i64], vec![t as i64])).map_err(|e| e.to_string())?;
+            let pitchf_t = Tensor::from_array((vec![1i64, t as i64], vec![0.0f32; t]))
+                .map_err(|e| e.to_string())?;
+            let _ = session.run(ort::inputs![
+                "phone" => phone_t,
+                "phone_lengths" => lengths_t,
+                "pitch" => pitch_t,
+                "pitchf" => pitchf_t,
+                "ds" => ds_t,
+                "rnd" => rnd_t,
+            ]);
+        }
+    } else if external_har {
+        let _ = session.run(ort::inputs![
+            "phone" => phone_t,
+            "ds" => ds_t,
+            "rnd" => rnd_t,
+        ]);
+    } else {
+        let lengths_t =
+            Tensor::from_array((vec![1i64], vec![t as i64])).map_err(|e| e.to_string())?;
+        let _ = session.run(ort::inputs![
+            "phone" => phone_t,
+            "phone_lengths" => lengths_t,
+            "ds" => ds_t,
+            "rnd" => rnd_t,
+        ]);
+    }
+    Ok(())
+}
+
+/// Общие базовые нейросети (ContentVec v2/v1 + RMVPE), загружаются ОДИН РАЗ на всё приложение.
+/// По умолчанию обе сети работают на CPU (не конкурируют с играми/браузером за GPU и экономят ~700 МБ VRAM),
+/// а на видеокарте остаётся только компактный 55-МБ генератор в отдельном потоке конвейера.
+pub struct SharedRvcRuntime {
+    pub cfg: RvcGlobalConfig,
+    pub root_dir: PathBuf,
+    vec_v2: Option<(Mutex<Session>, &'static str)>,
+    vec_v1: Option<(Mutex<Session>, &'static str)>,
+    rmvpe: Option<(Mutex<Session>, &'static str)>,
+    mel: RmvpeMelExtractor,
+    pub live_stats: Mutex<RvcLiveStats>,
+}
+
+impl SharedRvcRuntime {
+    pub fn load(root_dir: &Path, cfg: RvcGlobalConfig) -> Result<Self, String> {
+        let base_dir = resolve_path(root_dir, &cfg.base_models_dir);
+        let v2_path = base_dir.join("vec-768-layer-12.onnx");
+        let v1_path = base_dir.join("vec-256-layer-9.onnx");
+        let rmvpe_path = base_dir.join("rmvpe.onnx");
+
+        // По умолчанию ("auto" или "cpu") ContentVec и RMVPE работают на CPU —
+        // это полностью изолирует Stage 1 от загруженности GPU в играх/Chrome.
+        let vec_use_dml = match cfg.contentvec_backend.to_ascii_lowercase().as_str() {
+            "directml" | "gpu" => cfg.use_gpu_directml,
+            _ => false,
+        };
+        let f0_use_dml = match cfg.f0_backend.to_ascii_lowercase().as_str() {
+            "directml" | "gpu" => cfg.use_gpu_directml,
+            _ => false,
+        };
+
+        let parallel_cpu_threads = if !vec_use_dml && !f0_use_dml && cfg.use_rmvpe {
+            // ContentVec и RMVPE идут параллельно: по 4 потока на каждый (= 8 всего),
+            // чтобы оставлять свободные ядра для CS2 и системного audiodg.exe
+            (cfg.cpu_threads / 2).clamp(2, 4)
+        } else {
+            cfg.cpu_threads.clamp(1, 12)
+        };
+
+        let (_, _, _, _, _, window_ms) = compute_window_params(&cfg);
+        let warmup_16k = (window_ms as usize) * 16;
+
+        let vec_v2 = if v2_path.exists() {
+            let (mut sess, backend) = build_ort_session(
+                &v2_path,
+                vec_use_dml,
+                false,
+                cfg.gpu_device_id,
+                parallel_cpu_threads,
+            )?;
+            let dummy_len = warmup_16k + 320;
+            let dummy = Tensor::from_array((vec![1i64, dummy_len as i64], vec![0.0f32; dummy_len]))
+                .map_err(|e| e.to_string())?;
+            let _ = sess.run(ort::inputs!["source" => dummy]);
+            println!(
+                "[rvc-engine] Базовый энкодер RVC v2 загружен ({}, threads={}): {}",
+                backend,
+                parallel_cpu_threads,
+                v2_path.display()
+            );
+            Some((Mutex::new(sess), backend))
+        } else {
+            eprintln!(
+                "[rvc-engine] Не найден {} — RVC v2 модели не смогут работать!",
+                v2_path.display()
+            );
+            None
+        };
+
+        let vec_v1 = if v1_path.exists() {
+            match build_ort_session(
+                &v1_path,
+                vec_use_dml,
+                false,
+                cfg.gpu_device_id,
+                parallel_cpu_threads,
+            ) {
+                Ok((sess, backend)) => {
+                    println!(
+                        "[rvc-engine] Базовый энкодер RVC v1 загружен ({}): {}",
+                        backend,
+                        v1_path.display()
+                    );
+                    Some((Mutex::new(sess), backend))
+                }
+                Err(e) => {
+                    eprintln!("[rvc-engine] Не удалось загрузить RVC v1 энкодер: {}", e);
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        let mel = RmvpeMelExtractor::new();
+        let rmvpe = if cfg.use_rmvpe && rmvpe_path.exists() {
+            match build_ort_session(
+                &rmvpe_path,
+                f0_use_dml,
+                false,
+                cfg.gpu_device_id,
+                parallel_cpu_threads,
+            ) {
+                Ok((mut sess, backend)) => {
+                    let (dummy_mel, _, pad_t) = mel.compute_mel(&vec![0.0f32; warmup_16k]);
+                    if let Ok(t) = Tensor::from_array((vec![1i64, 128, pad_t as i64], dummy_mel)) {
+                        let _ = sess.run(ort::inputs!["input" => t]);
+                    }
+                    println!(
+                        "[rvc-engine] Базовый F0-детектор RMVPE загружен ({}, threads={}): {}",
+                        backend,
+                        parallel_cpu_threads,
+                        rmvpe_path.display()
+                    );
+                    Some((Mutex::new(sess), backend))
+                }
+                Err(e) => {
+                    eprintln!(
+                        "[rvc-engine] Не удалось загрузить RMVPE ({}), используется быстрый YIN.",
+                        e
+                    );
+                    None
+                }
+            }
+        } else {
+            if cfg.use_rmvpe {
+                eprintln!(
+                    "[rvc-engine] rmvpe.onnx не найден в {} — используется встроенный YIN.",
+                    base_dir.display()
+                );
+            }
+            None
+        };
+
+        let vec_tag = vec_v2
+            .as_ref()
+            .map(|(_, b)| *b)
+            .unwrap_or("отсутствует")
+            .to_string();
+        let f0_tag = rmvpe
+            .as_ref()
+            .map(|(_, b)| *b)
+            .unwrap_or("YIN-CPU")
+            .to_string();
+        let block_ms = cfg.block_ms;
+        Ok(Self {
+            cfg,
+            root_dir: root_dir.to_path_buf(),
+            vec_v2,
+            vec_v1,
+            rmvpe,
+            mel,
+            live_stats: Mutex::new(RvcLiveStats {
+                block_ms,
+                vec_backend: vec_tag,
+                f0_backend: f0_tag,
+                gen_backend: "DirectML-FP16".to_string(),
+                ..RvcLiveStats::default()
+            }),
+        })
+    }
+
+    pub fn has_encoder(&self, phone_dim: usize) -> bool {
+        if phone_dim == 256 {
+            self.vec_v1.is_some()
+        } else {
+            self.vec_v2.is_some()
+        }
+    }
+
+    pub fn backend_summary(&self) -> String {
+        let v2 = self.vec_v2.as_ref().map(|(_, b)| *b).unwrap_or("отсутствует");
+        let f0 = self.rmvpe.as_ref().map(|(_, b)| *b).unwrap_or("YIN-CPU");
+        format!("ContentVec={}, F0={}", v2, f0)
+    }
+
+    /// Ступень 1 конвейера (CPU): параллельно считает ContentVec и RMVPE/YIN + индекс `.vcidx`.
+    pub fn run_stage1_features(
+        &self,
+        audio_16k: &[f32],
+        voice: &VoiceModelAsset,
+    ) -> Result<(Stage1Features, Stage1Timings), String> {
+        let t_s1 = Instant::now();
+        let target_frames = (audio_16k.len() / 160).max(2);
+        let dim = voice.phone_dim;
+
+        let t_par = Instant::now();
+        let encoder_mutex = if dim == 256 {
+            &self
+                .vec_v1
+                .as_ref()
+                .ok_or_else(|| "Не загружен vec-256-layer-9.onnx для RVC v1".to_string())?
+                .0
+        } else {
+            &self
+                .vec_v2
+                .as_ref()
+                .ok_or_else(|| "Не загружен vec-768-layer-12.onnx для RVC v2".to_string())?
+                .0
+        };
+
+        let (vec_res, f0_res) = thread::scope(|scope| {
+            let h_vec = scope.spawn(|| -> Result<(Vec<f32>, usize, f32), String> {
+                let t0 = Instant::now();
+                let mut padded_16k = vec![0.0f32; audio_16k.len() + 320];
+                padded_16k[160..160 + audio_16k.len()].copy_from_slice(audio_16k);
+                let src_t =
+                    Tensor::from_array((vec![1i64, padded_16k.len() as i64], padded_16k))
+                        .map_err(|e| e.to_string())?;
+                let mut guard = encoder_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                let outputs = guard
+                    .run(ort::inputs!["source" => src_t])
+                    .map_err(|e| format!("ContentVec run error: {}", e))?;
+                let (shape, data) = outputs["embed"]
+                    .try_extract_tensor::<f32>()
+                    .map_err(|e| format!("ContentVec extract error: {}", e))?;
+                let t50 = shape.get(1).copied().unwrap_or(0) as usize;
+                Ok((data.to_vec(), t50, t0.elapsed().as_secs_f32() * 1000.0))
+            });
+
+            let h_f0 = scope.spawn(|| -> Result<(Vec<i64>, Vec<f32>, f32), String> {
+                let t0 = Instant::now();
+                let f0_hz = if voice.has_f0 {
+                    if let Some((ref rmvpe_mutex, _)) = self.rmvpe {
+                        let (mel_data, _raw_t, pad_t) = self.mel.compute_mel(audio_16k);
+                        let mel_t = Tensor::from_array((vec![1i64, 128, pad_t as i64], mel_data))
+                            .map_err(|e| e.to_string())?;
+                        let hidden = {
+                            let mut guard = rmvpe_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                            let outputs = guard
+                                .run(ort::inputs!["input" => mel_t])
+                                .map_err(|e| format!("RMVPE run error: {}", e))?;
+                            let (_shape, data) = outputs["output"]
+                                .try_extract_tensor::<f32>()
+                                .map_err(|e| format!("RMVPE extract error: {}", e))?;
+                            data.to_vec()
+                        };
+                        self.mel.decode_f0(&hidden, target_frames, 0.03)
+                    } else {
+                        estimate_f0_yin(audio_16k, target_frames)
+                    }
+                } else {
+                    vec![0.0f32; target_frames]
+                };
+                let (pitch, pitchf) = shift_and_quantize_f0(&f0_hz, voice.live_params.pitch_semitones());
+                Ok((pitch, pitchf, t0.elapsed().as_secs_f32() * 1000.0))
+            });
+
+            (
+                h_vec.join().map_err(|_| "ContentVec thread panic".to_string()),
+                h_f0.join().map_err(|_| "F0 thread panic".to_string()),
+            )
+        });
+
+        let (feats_50_orig, frames_50, contentvec_ms) = vec_res??;
+        let (pitch, pitchf, f0_ms) = f0_res??;
+        let parallel_enc_f0_ms = t_par.elapsed().as_secs_f32() * 1000.0;
+
+        if frames_50 == 0 {
+            return Err("ContentVec вернул 0 кадров".to_string());
+        }
+
+        let t_idx = Instant::now();
+        let cur_index_rate = voice.live_params.index_rate();
+        let feats_50_blended = if let Some(ref idx) = voice.index {
+            if idx.dim() == dim && cur_index_rate > 1e-4 {
+                idx.blend_features(
+                    &feats_50_orig,
+                    frames_50,
+                    cur_index_rate,
+                    self.cfg.index_nprobe,
+                    self.cfg.cpu_threads,
+                )
+            } else {
+                feats_50_orig.clone()
+            }
+        } else {
+            feats_50_orig.clone()
+        };
+        let index_ms = t_idx.elapsed().as_secs_f32() * 1000.0;
+
+        let protect = voice.live_params.protect().clamp(0.0, 0.5);
+        let apply_protect = voice.index.is_some() && cur_index_rate > 1e-4 && protect < 0.5;
+
+        let mut phone = vec![0.0f32; target_frames * dim];
+        for t in 0..target_frames {
+            let src_idx = (t / 2).min(frames_50 - 1);
+            let src_off = src_idx * dim;
+            let dst_off = t * dim;
+
+            if apply_protect && voice.has_f0 && pitchf[t] < 1.0 {
+                let inv_p = 1.0 - protect;
+                for d in 0..dim {
+                    phone[dst_off + d] =
+                        feats_50_blended[src_off + d] * protect + feats_50_orig[src_off + d] * inv_p;
+                }
+            } else {
+                phone[dst_off..dst_off + dim]
+                    .copy_from_slice(&feats_50_blended[src_off..src_off + dim]);
+            }
+        }
+
+        let timings = Stage1Timings {
+            contentvec_ms,
+            f0_ms,
+            parallel_enc_f0_ms,
+            index_ms,
+            stage1_ms: t_s1.elapsed().as_secs_f32() * 1000.0,
+        };
+
+        Ok((
+            Stage1Features {
+                phone,
+                pitch,
+                pitchf,
+                target_frames,
+            },
+            timings,
+        ))
+    }
+
+    /// Ступень 2 конвейера (GPU DirectML-FP16): запускает ТОЛЬКО компактный генератор (55 МБ).
+    pub fn run_stage2_generator(
+        &self,
+        feats: Stage1Features,
+        voice: &VoiceModelAsset,
+        rng: &mut FastNormalRng,
+    ) -> Result<(Vec<f32>, f32), String> {
+        let t_gen = Instant::now();
+        let target_frames = feats.target_frames;
+        let dim = voice.phone_dim;
+
+        let mut rnd_vec = vec![0.0f32; voice.inter_channels * target_frames];
+        rng.fill_normal(&mut rnd_vec);
+
+        let phone_t =
+            Tensor::from_array((vec![1i64, target_frames as i64, dim as i64], feats.phone))
+                .map_err(|e| e.to_string())?;
+        let ds_t = Tensor::from_array((vec![1i64], vec![0i64])).map_err(|e| e.to_string())?;
+        let rnd_t = Tensor::from_array((
+            vec![1i64, voice.inter_channels as i64, target_frames as i64],
+            rnd_vec,
+        ))
+        .map_err(|e| e.to_string())?;
+
+        let audio_out = {
+            let mut guard = voice.session.lock().unwrap_or_else(|e| e.into_inner());
+            let outputs = if voice.has_f0 {
+                let pitch_t = Tensor::from_array((vec![1i64, target_frames as i64], feats.pitch))
+                    .map_err(|e| e.to_string())?;
+                if voice.external_har {
+                    let har_vec = synthesize_external_har(
+                        &feats.pitchf,
+                        voice.model_sample_rate,
+                        voice.hop_length,
+                        rng,
+                    );
+                    let har_len = har_vec.len() as i64;
+                    let har_t = Tensor::from_array((vec![1i64, har_len, 1i64], har_vec))
+                        .map_err(|e| e.to_string())?;
+                    guard
+                        .run(ort::inputs![
+                            "phone" => phone_t,
+                            "pitch" => pitch_t,
+                            "har" => har_t,
+                            "ds" => ds_t,
+                            "rnd" => rnd_t,
+                        ])
+                        .map_err(|e| format!("RVC generator run error: {}", e))?
+                } else {
+                    let lengths_t = Tensor::from_array((vec![1i64], vec![target_frames as i64]))
+                        .map_err(|e| e.to_string())?;
+                    let pitchf_t =
+                        Tensor::from_array((vec![1i64, target_frames as i64], feats.pitchf))
+                            .map_err(|e| e.to_string())?;
+                    guard
+                        .run(ort::inputs![
+                            "phone" => phone_t,
+                            "phone_lengths" => lengths_t,
+                            "pitch" => pitch_t,
+                            "pitchf" => pitchf_t,
+                            "ds" => ds_t,
+                            "rnd" => rnd_t,
+                        ])
+                        .map_err(|e| format!("RVC generator run error: {}", e))?
+                }
+            } else if voice.external_har {
+                guard
+                    .run(ort::inputs![
+                        "phone" => phone_t,
+                        "ds" => ds_t,
+                        "rnd" => rnd_t,
+                    ])
+                    .map_err(|e| format!("RVC generator run error: {}", e))?
+            } else {
+                let lengths_t = Tensor::from_array((vec![1i64], vec![target_frames as i64]))
+                    .map_err(|e| e.to_string())?;
+                guard
+                    .run(ort::inputs![
+                        "phone" => phone_t,
+                        "phone_lengths" => lengths_t,
+                        "ds" => ds_t,
+                        "rnd" => rnd_t,
+                    ])
+                    .map_err(|e| format!("RVC generator run error: {}", e))?
+            };
+
+            let (_shape, data) = outputs["audio"]
+                .try_extract_tensor::<f32>()
+                .map_err(|e| format!("RVC generator extract error: {}", e))?;
+            data.to_vec()
+        };
+
+        Ok((audio_out, t_gen.elapsed().as_secs_f32() * 1000.0))
+    }
+
+    /// Последовательный прогон обеих ступеней (для `rvc-bench` и офлайн-конвертации WAV).
+    pub fn run_rvc_chunk(
+        &self,
+        audio_16k: &[f32],
+        voice: &VoiceModelAsset,
+        rng: &mut FastNormalRng,
+    ) -> Result<(Vec<f32>, ChunkTimings), String> {
+        let t_total = Instant::now();
+        let (feats, s1) = self.run_stage1_features(audio_16k, voice)?;
+        let target_frames = feats.target_frames;
+        let (audio_out, generator_ms) = self.run_stage2_generator(feats, voice, rng)?;
+
+        let timings = ChunkTimings {
+            contentvec_ms: s1.contentvec_ms,
+            f0_ms: s1.f0_ms,
+            parallel_enc_f0_ms: s1.parallel_enc_f0_ms,
+            index_ms: s1.index_ms,
+            stage1_ms: s1.stage1_ms,
+            generator_ms,
+            total_ms: t_total.elapsed().as_secs_f32() * 1000.0,
+            frames_100hz: target_frames,
+            out_samples: audio_out.len(),
+        };
+        Ok((audio_out, timings))
+    }
+}
+
+/// Плавный RVC RMS-огибатель на 64-мс окне (шаг 20 мс, как в оригинальном RVC).
+pub fn apply_rms_envelope(input_16k: &[f32], gen_audio: &mut [f32], rms_mix_rate: f32) {
+    let n_in = input_16k.len();
+    let n_out = gen_audio.len();
+    if n_in == 0 || n_out == 0 {
+        return;
+    }
+
+    let mix = rms_mix_rate.clamp(0.0, 1.0);
+    let power = 1.0 - mix;
+    let hop_in = 320usize;
+    let win_in = 1024usize;
+    let n_hops = ((n_in + hop_in - 1) / hop_in).max(1);
+    let win_out = ((win_in as u64 * n_out as u64) / (n_in.max(1) as u64)).max(1) as usize;
+
+    let mut scales = vec![0.0f32; n_hops];
+    for h in 0..n_hops {
+        let c_in = (h * hop_in + hop_in / 2).min(n_in.saturating_sub(1));
+        let i0 = c_in.saturating_sub(win_in / 2);
+        let i1 = (i0 + win_in).min(n_in).max(i0 + 1);
+
+        let c_out = ((c_in as u64 * n_out as u64) / (n_in.max(1) as u64)) as usize;
+        let o0 = c_out.saturating_sub(win_out / 2);
+        let o1 = (o0 + win_out).min(n_out).max(o0 + 1);
+
+        let rms_in = (input_16k[i0..i1].iter().map(|&x| x * x).sum::<f32>()
+            / ((i1 - i0) as f32)
+            + 1e-10)
+            .sqrt();
+        let rms_out = (gen_audio[o0..o1].iter().map(|&x| x * x).sum::<f32>()
+            / ((o1 - o0) as f32)
+            + 1e-10)
+            .sqrt();
+
+        scales[h] = if rms_in < 0.0010 {
+            0.0
+        } else if rms_in < 0.0040 {
+            let g = (rms_in - 0.0010) / (0.0040 - 0.0010);
+            (rms_in / rms_out.max(1e-4)).clamp(0.0, 1.5).powf(power) * g
+        } else {
+            (rms_in / rms_out.max(1e-4)).clamp(0.15, 2.0).powf(power)
+        };
+    }
+
+    for h in 0..n_hops {
+        let o_start = (h * n_out) / n_hops;
+        let o_end = (((h + 1) * n_out) / n_hops).min(n_out);
+        if o_end <= o_start {
+            continue;
+        }
+        let s0 = if h > 0 { scales[h - 1] } else { scales[0] };
+        let s1 = scales[h];
+        let len = (o_end - o_start) as f32;
+        for (idx, s) in gen_audio[o_start..o_end].iter_mut().enumerate() {
+            let t = (idx as f32 + 1.0) / len;
+            *s *= s0 + (s1 - s0) * t;
+        }
+    }
+}
+
+struct Stage1Job {
+    generation: u64,
+    /// Сырой моно-блок в частоте потока (48 кГц): ресемплинг и ФВЧ вынесены с аудиопотока в worker_s1!
+    block_mono: Vec<f32>,
+    stream_sr: u32,
+    force_silent: bool,
+}
+
+enum Stage2Job {
+    Silent {
+        generation: u64,
+        stream_sr: u32,
+    },
+    Voice {
+        generation: u64,
+        audio_16k: Vec<f32>,
+        stream_sr: u32,
+        feats: Stage1Features,
+        s1_timings: Stage1Timings,
+    },
+}
+
+struct InferenceResult {
+    generation: u64,
+    stitched_block: Vec<f32>,
+    is_silent: bool,
+    e2e_ms: f32,
+}
+
+/// Начальный безопасный запас джиттер-буфера для 2-ступенчатого конвейера `S1(CPU) -> S2(GPU)`:
+/// В установившемся режиме минимум FIFO перед приходом блока = `cushion - E2E`.
+/// Поэтому запас должен быть `max_E2E + 85 мс` — это даёт 0 прерываний даже при всплесках нагрузки CS2.
+#[inline]
+fn initial_cushion_ms(block_ms: u32, use_rmvpe: bool) -> f32 {
+    if use_rmvpe {
+        (block_ms as f32 + 85.0).clamp(240.0, 320.0)
+    } else {
+        (block_ms as f32 + 65.0).clamp(190.0, 260.0)
+    }
+}
+
+pub struct RvcVoiceProcessor {
+    voice_name: String,
+    backend_tag: &'static str,
+    block_ms: u32,
+    dynamic_cushion_ms: f32,
+    e2e_peak_ms: f32,
+    underrun_penalty_ms: f32,
+    clean_voice_blocks: u32,
+    last_reset_at: Instant,
+    last_penalty_bump_at: Instant,
+    last_active_at: Instant,
+    current_sr: u32,
+    input_stream_accum: Vec<f32>,
+    output_fifo: VecDeque<f32>,
+    last_out_sample: f32,
+    recover_fade_rem: usize,
+    underrun_count: Arc<AtomicU64>,
+    fifo_ms_bits: Arc<AtomicU32>,
+    target_fifo_ms_bits: Arc<AtomicU32>,
+    generation: Arc<AtomicU64>,
+    pending_s1: Arc<AtomicUsize>,
+    s1_tx: Option<Sender<Stage1Job>>,
+    res_rx: Receiver<InferenceResult>,
+    worker_s1: Option<JoinHandle<()>>,
+    worker_s2: Option<JoinHandle<()>>,
+}
+
+impl RvcVoiceProcessor {
+    pub fn new(runtime: Arc<SharedRvcRuntime>, voice: Arc<VoiceModelAsset>) -> Self {
+        let (block_ms, _extra_ms, right_pad_ms, sola_fade_ms, sola_search_ms, window_ms) =
+            compute_window_params(&runtime.cfg);
+        let window_samples_16k = (window_ms as usize) * 16;
+        let init_cushion = initial_cushion_ms(block_ms, runtime.cfg.use_rmvpe);
+
+        let generation = Arc::new(AtomicU64::new(1));
+        let pending_s1 = Arc::new(AtomicUsize::new(0));
+        let underrun_count = Arc::new(AtomicU64::new(0));
+        let fifo_ms_bits = Arc::new(AtomicU32::new(((block_ms as f32) + init_cushion).to_bits()));
+        let target_fifo_ms_bits =
+            Arc::new(AtomicU32::new(((block_ms as f32) + init_cushion).to_bits()));
+
+        let (s1_tx, s1_rx) = mpsc::channel::<Stage1Job>();
+        let (s2_tx, s2_rx) = mpsc::channel::<Stage2Job>();
+        let (res_tx, res_rx) = mpsc::channel::<InferenceResult>();
+
+        let voice_name = voice.name.clone();
+        let backend_tag = if voice.backend.starts_with("DirectML") {
+            "rvc-pipeline-gpu"
+        } else {
+            "rvc-cpu"
+        };
+
+        // --- Поток Ступени 1 (CPU: Ресемплинг + ФВЧ + ContentVec || RMVPE + .vcidx) ---
+        let gen_s1 = Arc::clone(&generation);
+        let pend_s1 = Arc::clone(&pending_s1);
+        let rt_s1 = Arc::clone(&runtime);
+        let voice_s1 = Arc::clone(&voice);
+        let worker_s1 = thread::Builder::new()
+            .name(format!("rvc-cpu-s1-{}", voice.id))
+            .spawn(move || {
+                set_worker_above_normal_priority();
+                let mut hpf_16k = HighPass80Hz::new(16_000);
+                let mut rolling_16k = vec![0.0f32; window_samples_16k];
+                let mut speech_hangover_blocks: u8 = 0;
+                let mut last_gen = 0u64;
+
+                while let Ok(job) = s1_rx.recv() {
+                    pend_s1.fetch_sub(1, Ordering::AcqRel);
+                    if job.generation != gen_s1.load(Ordering::Acquire) {
+                        continue;
+                    }
+                    if job.generation != last_gen {
+                        hpf_16k.reset();
+                        rolling_16k.fill(0.0);
+                        speech_hangover_blocks = 0;
+                        last_gen = job.generation;
+                    }
+
+                    if job.force_silent {
+                        let _ = s2_tx.send(Stage2Job::Silent {
+                            generation: job.generation,
+                            stream_sr: job.stream_sr,
+                        });
+                        continue;
+                    }
+
+                    let mut block_16k = resample_mono(&job.block_mono, job.stream_sr, 16_000);
+                    hpf_16k.process_in_place(&mut block_16k);
+
+                    let n_new = block_16k.len().min(window_samples_16k);
+                    let keep = window_samples_16k - n_new;
+                    rolling_16k.copy_within(n_new..window_samples_16k, 0);
+                    rolling_16k[keep..].copy_from_slice(&block_16k[..n_new]);
+
+                    let block_rms = (block_16k.iter().map(|&x| x * x).sum::<f32>()
+                        / (block_16k.len().max(1) as f32))
+                        .sqrt();
+
+                    // Мягкий порог (0.0012 ≈ -58 дБ) + выдержка 3 блока, чтобы тихие согласные никогда не обрезались
+                    let is_silent = if block_rms >= 0.0012 {
+                        speech_hangover_blocks = 3;
+                        false
+                    } else if speech_hangover_blocks > 0 {
+                        speech_hangover_blocks -= 1;
+                        false
+                    } else {
+                        true
+                    };
+
+                    if is_silent {
+                        let _ = s2_tx.send(Stage2Job::Silent {
+                            generation: job.generation,
+                            stream_sr: job.stream_sr,
+                        });
+                        continue;
+                    }
+
+                    match rt_s1.run_stage1_features(&rolling_16k, &voice_s1) {
+                        Ok((feats, s1_timings)) => {
+                            if job.generation == gen_s1.load(Ordering::Acquire) {
+                                let _ = s2_tx.send(Stage2Job::Voice {
+                                    generation: job.generation,
+                                    audio_16k: rolling_16k.clone(),
+                                    stream_sr: job.stream_sr,
+                                    feats,
+                                    s1_timings,
+                                });
+                            }
+                        }
+                        Err(err) => {
+                            vc_core::log_error(
+                                "rvc-engine",
+                                format!("Ошибка извлечения признаков ({})", voice_s1.name),
+                                Some(err.clone()),
+                            );
+                            eprintln!("[rvc-s1] Ошибка признаков '{}': {}", voice_s1.name, err);
+                            let _ = s2_tx.send(Stage2Job::Silent {
+                                generation: job.generation,
+                                stream_sr: job.stream_sr,
+                            });
+                        }
+                    }
+                }
+            })
+            .ok();
+
+        // --- Поток Ступени 2 (GPU: только 55-МБ Generator FP16 + RMS + SOLA) ---
+        let gen_s2 = Arc::clone(&generation);
+        let underrun_s2 = Arc::clone(&underrun_count);
+        let fifo_ms_s2 = Arc::clone(&fifo_ms_bits);
+        let target_fifo_s2 = Arc::clone(&target_fifo_ms_bits);
+        let rt_s2 = Arc::clone(&runtime);
+        let voice_s2 = Arc::clone(&voice);
+        let worker_s2 = thread::Builder::new()
+            .name(format!("rvc-gpu-s2-{}", voice.id))
+            .spawn(move || {
+                set_worker_above_normal_priority();
+                let mut rng = FastNormalRng::new(0x5EED_1234_ABCD_EF01);
+                let mut sola_sr = 48_000u32;
+                let mut sola = make_sola(sola_sr, block_ms, sola_fade_ms, sola_search_ms);
+                let mut last_gen = 0u64;
+                let mut log_counter = 0u64;
+
+                while let Ok(job) = s2_rx.recv() {
+                    match job {
+                        Stage2Job::Silent {
+                            generation: jgen,
+                            stream_sr,
+                        } => {
+                            if jgen != gen_s2.load(Ordering::Acquire) {
+                                continue;
+                            }
+                            if jgen != last_gen || stream_sr != sola_sr {
+                                sola_sr = stream_sr;
+                                sola = make_sola(sola_sr, block_ms, sola_fade_ms, sola_search_ms);
+                                last_gen = jgen;
+                            }
+                            let silent_block = sola.stitch_silence();
+                            if jgen == gen_s2.load(Ordering::Acquire) {
+                                let _ = res_tx.send(InferenceResult {
+                                    generation: jgen,
+                                    stitched_block: silent_block,
+                                    is_silent: true,
+                                    e2e_ms: 0.0,
+                                });
+                            }
+                        }
+                        Stage2Job::Voice {
+                            generation: jgen,
+                            audio_16k,
+                            stream_sr,
+                            feats,
+                            s1_timings,
+                        } => {
+                            if jgen != gen_s2.load(Ordering::Acquire) {
+                                continue;
+                            }
+                            if jgen != last_gen || stream_sr != sola_sr {
+                                sola_sr = stream_sr;
+                                sola = make_sola(sola_sr, block_ms, sola_fade_ms, sola_search_ms);
+                                last_gen = jgen;
+                            }
+
+                            let t_s2_total = Instant::now();
+                            match rt_s2.run_stage2_generator(feats, &voice_s2, &mut rng) {
+                                Ok((mut raw_audio, gen_ms)) => {
+                                    apply_rms_envelope(
+                                        &audio_16k,
+                                        &mut raw_audio,
+                                        voice_s2.live_params.rms_mix_rate(),
+                                    );
+                                    let resampled = resample_mono(
+                                        &raw_audio,
+                                        voice_s2.model_sample_rate,
+                                        stream_sr,
+                                    );
+
+                                    let right_pad_samples =
+                                        (stream_sr as usize * right_pad_ms as usize) / 1000;
+                                    let cand_len = sola.required_candidate_len();
+                                    let end = resampled.len().saturating_sub(right_pad_samples);
+                                    let start = end.saturating_sub(cand_len);
+                                    let stitched = sola.stitch(&resampled[start..end]);
+
+                                    let s2_wall_ms = t_s2_total.elapsed().as_secs_f32() * 1000.0;
+                                    let e2e_ms = s1_timings.stage1_ms + s2_wall_ms;
+
+                                    log_counter += 1;
+                                    let ur_now = underrun_s2.load(Ordering::Relaxed);
+                                    let pipe_rtf_now =
+                                        s1_timings.stage1_ms.max(gen_ms) / (block_ms as f32);
+                                    let fifo_ms_now =
+                                        f32::from_bits(fifo_ms_s2.load(Ordering::Relaxed));
+                                    let tgt_ms_now =
+                                        f32::from_bits(target_fifo_s2.load(Ordering::Relaxed));
+
+                                    if let Ok(mut st) = rt_s2.live_stats.lock() {
+                                        st.active_voice = voice_s2.name.clone();
+                                        st.stage1_ms = s1_timings.stage1_ms;
+                                        st.vec_ms = s1_timings.contentvec_ms;
+                                        st.f0_ms = s1_timings.f0_ms;
+                                        st.index_ms = s1_timings.index_ms;
+                                        st.stage2_ms = gen_ms;
+                                        st.e2e_ms = e2e_ms;
+                                        st.fifo_ms = fifo_ms_now;
+                                        st.target_fifo_ms = tgt_ms_now;
+                                        st.pipe_rtf = pipe_rtf_now;
+                                        st.block_ms = block_ms;
+                                        st.underruns = ur_now;
+                                        st.chunks_processed = st.chunks_processed.saturating_add(1);
+                                        st.gen_backend = voice_s2.backend.to_string();
+                                    }
+                                    if log_counter == 1 || log_counter % 25 == 0 {
+                                        println!(
+                                            "[rvc] {} | S1={:.1}мс || S2={:.1}мс (E2E={:.1}мс) | FIFO={:.0}/{:.0}мс | RTF={:.2} | ur={}",
+                                            voice_s2.name,
+                                            s1_timings.stage1_ms,
+                                            gen_ms,
+                                            e2e_ms,
+                                            fifo_ms_now,
+                                            tgt_ms_now,
+                                            pipe_rtf_now,
+                                            ur_now
+                                        );
+                                    }
+
+                                    if jgen == gen_s2.load(Ordering::Acquire) {
+                                        let _ = res_tx.send(InferenceResult {
+                                            generation: jgen,
+                                            stitched_block: stitched,
+                                            is_silent: false,
+                                            e2e_ms,
+                                        });
+                                    }
+                                }
+                                Err(err) => {
+                                    vc_core::log_error(
+                                        "rvc-engine",
+                                        format!("Ошибка генератора ({})", voice_s2.name),
+                                        Some(err.clone()),
+                                    );
+                                    eprintln!("[rvc-s2] Ошибка генератора '{}': {}", voice_s2.name, err);
+                                    let fallback = sola.stitch_silence();
+                                    if jgen == gen_s2.load(Ordering::Acquire) {
+                                        let _ = res_tx.send(InferenceResult {
+                                            generation: jgen,
+                                            stitched_block: fallback,
+                                            is_silent: true,
+                                            e2e_ms: 0.0,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            })
+            .ok();
+
+        let mut proc = Self {
+            voice_name,
+            backend_tag,
+            block_ms,
+            dynamic_cushion_ms: init_cushion,
+            e2e_peak_ms: (init_cushion - 85.0).max(110.0),
+            underrun_penalty_ms: 0.0,
+            clean_voice_blocks: 0,
+            last_reset_at: Instant::now(),
+            last_penalty_bump_at: Instant::now() - std::time::Duration::from_secs(10),
+            last_active_at: Instant::now(),
+            current_sr: 48_000,
+            input_stream_accum: Vec::with_capacity(16_384),
+            output_fifo: VecDeque::with_capacity(65_536),
+            last_out_sample: 0.0,
+            recover_fade_rem: 0,
+            underrun_count,
+            fifo_ms_bits,
+            target_fifo_ms_bits,
+            generation,
+            pending_s1,
+            s1_tx: Some(s1_tx),
+            res_rx,
+            worker_s1,
+            worker_s2,
+        };
+        proc.prefill_jitter_buffer(48_000, 0.0);
+        proc
+    }
+
+    fn target_fifo_ms(&self) -> f32 {
+        (self.block_ms as f32) + self.dynamic_cushion_ms
+    }
+
+    fn preroll_samples(&self, sr: u32) -> usize {
+        (((sr as f32) * self.target_fifo_ms()) / 1000.0).round() as usize
+    }
+
+    fn prefill_jitter_buffer(&mut self, sr: u32, extra_cold_ms: f32) {
+        self.output_fifo.clear();
+        let preroll_ms = self.target_fifo_ms() + extra_cold_ms;
+        let preroll = (((sr as f32) * preroll_ms) / 1000.0).round() as usize;
+        self.output_fifo
+            .extend(std::iter::repeat(0.0f32).take(preroll));
+    }
+}
+
+fn make_sola(sr: u32, block_ms: u32, fade_ms: u32, search_ms: u32) -> SolaStitcher {
+    let block_len = ((sr as usize) * (block_ms as usize)) / 1000;
+    let fade_len = ((sr as usize) * (fade_ms as usize)) / 1000;
+    let search_len = ((sr as usize) * (search_ms as usize)) / 1000;
+    SolaStitcher::new(block_len.max(64), fade_len.max(16), search_len.max(16))
+}
+
+impl VoiceProcessor for RvcVoiceProcessor {
+    fn process(&mut self, samples: &mut [f32], sample_rate: u32, channels: usize) {
+        if channels == 0 || samples.is_empty() {
+            return;
+        }
+        let sr = sample_rate.max(8_000);
+        if sr != self.current_sr {
+            self.current_sr = sr;
+            self.reset();
+        }
+
+        let frames = samples.len() / channels;
+        let cur_gen = self.generation.load(Ordering::Acquire);
+        let block_samples_stream = ((sr as usize) * (self.block_ms as usize)) / 1000;
+
+        // 1. Забираем готовые блоки из S2 и отслеживаем ПИКОВОЕ время E2E (быстрый рост, медленный спад),
+        // чтобы в нижней точке буфера всегда оставалось >= 85 мс запаса против лагов CS2/Windows!
+        while let Ok(res) = self.res_rx.try_recv() {
+            if res.generation != cur_gen {
+                continue;
+            }
+            if !res.is_silent && res.e2e_ms > 1.0 {
+                if res.e2e_ms > self.e2e_peak_ms {
+                    self.e2e_peak_ms = 0.65 * res.e2e_ms + 0.35 * self.e2e_peak_ms;
+                } else {
+                    self.e2e_peak_ms = 0.015 * res.e2e_ms + 0.985 * self.e2e_peak_ms;
+                }
+                self.clean_voice_blocks = self.clean_voice_blocks.saturating_add(1);
+                if self.clean_voice_blocks >= 20 && self.underrun_penalty_ms > 0.0 {
+                    self.underrun_penalty_ms = (self.underrun_penalty_ms - 10.0).max(0.0);
+                    self.clean_voice_blocks = 0;
+                }
+                self.dynamic_cushion_ms =
+                    (self.e2e_peak_ms + 85.0 + self.underrun_penalty_ms).clamp(180.0, 380.0);
+            }
+
+            let target_fifo = self.preroll_samples(sr);
+            if res.is_silent {
+                // ВАЖНО: начало silent-блока содержит 20-мс SOLA fade-out прошлого слова!
+                // Поэтому лишнюю тишину подрезаем ТОЛЬКО с КОНЦА блока (`..keep_len`), никогда с начала!
+                if self.output_fifo.len() > target_fifo + block_samples_stream / 2 {
+                    let excess = self.output_fifo.len() - target_fifo;
+                    let fade_guard = ((sr as usize) * 35) / 1000;
+                    let max_trim = res.stitched_block.len().saturating_sub(fade_guard);
+                    let trim = excess.min(max_trim);
+                    let keep_len = res.stitched_block.len() - trim;
+                    self.output_fifo.extend(&res.stitched_block[..keep_len]);
+                } else {
+                    self.output_fifo.extend(res.stitched_block);
+                    if self.output_fifo.len() < target_fifo {
+                        let missing = (target_fifo - self.output_fifo.len())
+                            .min(((sr as usize) * 120) / 1000);
+                        self.output_fifo
+                            .extend(std::iter::repeat(0.0f32).take(missing));
+                    }
+                }
+            } else {
+                self.output_fifo.extend(res.stitched_block);
+            }
+        }
+
+        // Аварийный потолок буфера (только если накопилось > ~1.3 сек)
+        let target_fifo = self.preroll_samples(sr);
+        let hard_max_fifo = block_samples_stream * 4 + target_fifo;
+        while self.output_fifo.len() > hard_max_fifo {
+            self.output_fifo.pop_front();
+        }
+
+        // 2. Сверхбыстрое накопление моно-сигнала (< 0.02 мс на аудиопотоке)
+        // Всегда сохраняем баланс 1 входной блок -> 1 выходной блок!
+        let inv_ch = 1.0 / (channels as f32);
+        for f in 0..frames {
+            let base = f * channels;
+            let mut mono = 0.0f32;
+            for c in 0..channels {
+                mono += samples[base + c];
+            }
+            self.input_stream_accum.push(mono * inv_ch);
+        }
+
+        while self.input_stream_accum.len() >= block_samples_stream {
+            let block_mono: Vec<f32> = self
+                .input_stream_accum
+                .drain(..block_samples_stream)
+                .collect();
+
+            if let Some(ref tx) = self.s1_tx {
+                let overloaded = self.pending_s1.load(Ordering::Acquire) >= 6;
+                self.pending_s1.fetch_add(1, Ordering::AcqRel);
+                let _ = tx.send(Stage1Job {
+                    generation: cur_gen,
+                    block_mono: if overloaded { Vec::new() } else { block_mono },
+                    stream_sr: sr,
+                    force_silent: overloaded,
+                });
+            }
+        }
+
+        // 3. Выдача сэмплов из FIFO
+        let mut had_underrun = false;
+        for f in 0..frames {
+            let v = match self.output_fifo.pop_front() {
+                Some(mut s) => {
+                    if self.recover_fade_rem > 0 {
+                        let t = 1.0 - (self.recover_fade_rem as f32 / 96.0);
+                        s = self.last_out_sample * (1.0 - t) + s * t;
+                        self.recover_fade_rem -= 1;
+                    }
+                    self.last_out_sample = s;
+                    s
+                }
+                None => {
+                    had_underrun = true;
+                    self.recover_fade_rem = 96;
+                    self.last_out_sample *= 0.96;
+                    self.last_out_sample
+                }
+            };
+            let base = f * channels;
+            for c in 0..channels {
+                samples[base + c] = v;
+            }
+        }
+        self.last_active_at = Instant::now();
+        if had_underrun {
+            self.underrun_count.fetch_add(1, Ordering::Relaxed);
+            self.clean_voice_blocks = 0;
+            let past_grace =
+                self.last_reset_at.elapsed() >= std::time::Duration::from_millis(1200);
+            let past_cooldown =
+                self.last_penalty_bump_at.elapsed() >= std::time::Duration::from_millis(1500);
+            if past_grace && past_cooldown {
+                self.last_penalty_bump_at = Instant::now();
+                self.underrun_penalty_ms = (self.underrun_penalty_ms + 20.0).min(100.0);
+                self.dynamic_cushion_ms =
+                    (self.e2e_peak_ms + 85.0 + self.underrun_penalty_ms).clamp(180.0, 380.0);
+            }
+        }
+
+        let fifo_ms = (self.output_fifo.len() as f32 * 1000.0) / (sr as f32);
+        self.fifo_ms_bits.store(fifo_ms.to_bits(), Ordering::Relaxed);
+        self.target_fifo_ms_bits
+            .store(self.target_fifo_ms().to_bits(), Ordering::Relaxed);
+    }
+
+    fn reset(&mut self) {
+        let was_long_idle = self.last_active_at.elapsed() >= std::time::Duration::from_secs(20);
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        self.input_stream_accum.clear();
+        self.last_out_sample = 0.0;
+        self.recover_fade_rem = 0;
+        self.clean_voice_blocks = 0;
+        self.underrun_penalty_ms = 0.0;
+        self.last_reset_at = Instant::now();
+        self.last_active_at = Instant::now();
+        while self.res_rx.try_recv().is_ok() {}
+        // После долгого простоя (> 20 сек) даём разовый +140 мс запас на пробуждение DirectML/CPU
+        // вместо блокирующего Warmup-задания — в ближайшей паузе запас сам сожмётся обратно!
+        let extra_cold_ms = if was_long_idle { 140.0 } else { 0.0 };
+        self.prefill_jitter_buffer(self.current_sr, extra_cold_ms);
+    }
+
+    fn backend_label(&self) -> &'static str {
+        let _ = &self.voice_name;
+        self.backend_tag
+    }
+}
+
+impl Drop for RvcVoiceProcessor {
+    fn drop(&mut self) {
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        self.s1_tx.take();
+        if let Some(h1) = self.worker_s1.take() {
+            let _ = h1.join();
+        }
+        if let Some(h2) = self.worker_s2.take() {
+            let _ = h2.join();
+        }
+    }
+}
+pub struct RvcProcessorFactory {
+    root_dir: PathBuf,
+    rvc_cfg: RvcGlobalConfig,
+    runtime: Option<Arc<SharedRvcRuntime>>,
+    gen_cache: Mutex<HashMap<PathBuf, Arc<CachedGeneratorEntry>>>,
+    idx_cache: Mutex<HashMap<PathBuf, Arc<VcIndex>>>,
+    fallback: DefaultProcessorFactory,
+}
+
+impl RvcProcessorFactory {
+    pub fn new<P: AsRef<Path>>(root_dir: P, rvc_cfg: RvcGlobalConfig) -> Self {
+        let root = root_dir.as_ref().to_path_buf();
+        let runtime = match SharedRvcRuntime::load(&root, rvc_cfg.clone()) {
+            Ok(rt) => Some(Arc::new(rt)),
+            Err(err) => {
+                vc_core::log_error("rvc-engine", "Ошибка загрузки базовых моделей (ContentVec/RMVPE)", Some(err.clone()));
+                eprintln!("[rvc-engine] Ошибка инициализации базовых моделей: {}", err);
+                None
+            }
+        };
+
+        Self {
+            root_dir: root,
+            rvc_cfg,
+            runtime,
+            gen_cache: Mutex::new(HashMap::new()),
+            idx_cache: Mutex::new(HashMap::new()),
+            fallback: DefaultProcessorFactory,
+        }
+    }
+
+    pub fn backend_summary(&self) -> String {
+        match &self.runtime {
+            Some(rt) => rt.backend_summary(),
+            None => "RVC не инициализирован (только Builtin DSP)".to_string(),
+        }
+    }
+
+    pub fn live_stats(&self) -> RvcLiveStats {
+        match &self.runtime {
+            Some(rt) => rt
+                .live_stats
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or_default(),
+            None => RvcLiveStats::default(),
+        }
+    }
+
+    /// Собирает процессор для Тестовой студии (30 сек) и возвращает handle `RvcLiveParams`
+    /// для изменения тона, похожести и защиты согласных в реальном времени без перезагрузки.
+    pub fn build_studio_processor(
+        &self,
+        profile: &VoiceProfile,
+    ) -> Result<(Box<dyn VoiceProcessor>, Arc<RvcLiveParams>), String> {
+        match &profile.engine {
+            VoiceEngineConfig::BuiltinDsp { .. } => {
+                let proc = self.fallback.build(profile);
+                let dummy = Arc::new(RvcLiveParams::new(0, 0.5, 0.33, 0.65));
+                Ok((proc, dummy))
+            }
+            VoiceEngineConfig::RvcOnnx { .. } => {
+                let Some(ref rt) = self.runtime else {
+                    let msg = "Базовые нейросети RVC не загружены — проверьте папку models/base.".to_string();
+                    vc_core::log_error("voice-studio", &msg, None);
+                    return Err(msg);
+                };
+                let asset = VoiceModelAsset::load_with_cache(
+                    &self.root_dir,
+                    profile,
+                    &self.rvc_cfg,
+                    &self.gen_cache,
+                    &self.idx_cache,
+                )
+                .map_err(|e| {
+                    vc_core::log_error(
+                        "voice-studio",
+                        format!("Не удалось открыть модель '{}'", profile.name),
+                        Some(e.clone()),
+                    );
+                    e
+                })?;
+                if !rt.has_encoder(asset.phone_dim) {
+                    let msg = format!(
+                        "Отсутствует базовый энкодер ({}-dim) для модели '{}'.",
+                        asset.phone_dim, profile.name
+                    );
+                    vc_core::log_error("voice-studio", &msg, None);
+                    return Err(msg);
+                }
+                let live = Arc::clone(&asset.live_params);
+                let proc = Box::new(RvcVoiceProcessor::new(Arc::clone(rt), Arc::new(asset)));
+                Ok((proc, live))
+            }
+        }
+    }
+
+    /// Анализирует 30-секундную тестовую запись голоса (48 кГц моно):
+    /// измеряет уровень фонового шума, громкость речи, медианный тон голоса (F0) и выбирает
+    /// самый чистый 1.2-секундный фрагмент речи для нейросетевого зондирования.
+    pub fn analyze_sample(&self, samples_48k: &[f32]) -> SampleAnalysis {
+        let duration_sec = samples_48k.len() as f32 / 48_000.0;
+        if samples_48k.len() < 1600 {
+            return SampleAnalysis {
+                duration_sec,
+                speech_rms_db: -60.0,
+                noise_floor_db: -60.0,
+                recommended_gate_db: -40.0,
+                median_f0_hz: 140.0,
+                voiced_ratio: 0.0,
+                voiced_excerpt_16k: vec![0.0f32; 16_000],
+            };
+        }
+
+        let mut audio_16k = resample_mono(samples_48k, 48_000, 16_000);
+        let mut hpf = HighPass80Hz::new(16_000);
+        hpf.process_in_place(&mut audio_16k);
+
+        // 1. Разбиваем на окна по 50 мс (800 сэмплов @ 16 кГц) для оценки шума и речи
+        let win = 800usize;
+        let mut frame_dbs = Vec::with_capacity(audio_16k.len() / win + 1);
+        for chunk in audio_16k.chunks(win) {
+            if chunk.len() < 200 {
+                continue;
+            }
+            let rms = (chunk.iter().map(|&x| x * x).sum::<f32>() / chunk.len() as f32).sqrt();
+            let db = if rms < 1e-5 { -90.0 } else { (20.0 * rms.log10()).clamp(-90.0, 0.0) };
+            frame_dbs.push(db);
+        }
+        let mut sorted_dbs = frame_dbs.clone();
+        sorted_dbs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+
+        let noise_floor_db = if sorted_dbs.is_empty() {
+            -55.0
+        } else {
+            let p15 = ((sorted_dbs.len() as f32) * 0.15) as usize;
+            sorted_dbs[p15.min(sorted_dbs.len() - 1)].clamp(-70.0, -25.0)
+        };
+        let speech_rms_db = if sorted_dbs.is_empty() {
+            -22.0
+        } else {
+            let p80 = ((sorted_dbs.len() as f32) * 0.80) as usize;
+            sorted_dbs[p80.min(sorted_dbs.len() - 1)].clamp(-45.0, -3.0)
+        };
+        let recommended_gate_db = (noise_floor_db + 7.0).clamp(-48.0, (speech_rms_db - 8.0).clamp(-48.0, -22.0));
+
+        // 2. Выбираем самый выразительный речевой фрагмент ~1.2 сек (19200 сэмплов @ 16 кГц)
+        let excerpt_len = 19_200usize.min(audio_16k.len());
+        let mut best_start = 0usize;
+        let mut best_energy = -1.0f32;
+        let step = 3_200usize;
+        let mut pos = 0usize;
+        while pos + excerpt_len <= audio_16k.len() {
+            let slice = &audio_16k[pos..pos + excerpt_len];
+            let energy: f32 = slice.iter().map(|&x| x * x).sum::<f32>() / slice.len() as f32;
+            if energy > best_energy {
+                best_energy = energy;
+                best_start = pos;
+            }
+            pos += step;
+        }
+        let voiced_excerpt_16k = audio_16k[best_start..best_start + excerpt_len].to_vec();
+
+        // 3. Оцениваем медианный тон голоса (F0) по речевым фрагментам (до первых 10 сек)
+        let f0_scan_len = audio_16k.len().min(160_000);
+        let frames_100hz = (f0_scan_len / 160).max(2);
+        let f0_hz = estimate_f0_yin(&audio_16k[..f0_scan_len], frames_100hz);
+        let mut voiced_f0: Vec<f32> = f0_hz
+            .iter()
+            .copied()
+            .filter(|&f| (65.0..=450.0).contains(&f))
+            .collect();
+        voiced_f0.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+
+        let voiced_ratio = voiced_f0.len() as f32 / (f0_hz.len().max(1) as f32);
+        let median_f0_hz = if voiced_f0.is_empty() {
+            135.0
+        } else {
+            voiced_f0[voiced_f0.len() / 2]
+        };
+
+        SampleAnalysis {
+            duration_sec,
+            speech_rms_db,
+            noise_floor_db,
+            recommended_gate_db,
+            median_f0_hz,
+            voiced_ratio,
+            voiced_excerpt_16k,
+        }
+    }
+
+    /// Полная многоступенчатая автокалибровка модели по НЕСКОЛЬКИМ тестовым записям пользователя
+    /// (спокойная, быстрая, громкая, тихая речь) с отчётом о прогрессе `0.0..=1.0`.
+    pub fn auto_calibrate_voice_multi<F>(
+        &self,
+        profile: &VoiceProfile,
+        takes: &[(String, Arc<Vec<f32>>)],
+        target: AutoTuneTarget,
+        mut on_progress: F,
+    ) -> Result<AutoTuneResult, String>
+    where
+        F: FnMut(f32, String),
+    {
+        if takes.is_empty() {
+            return Err("Добавьте хотя бы одну тестовую запись голоса.".to_string());
+        }
+
+        on_progress(
+            0.05,
+            format!("Этап 1/4: анализ акустики ({} зап.)...", takes.len()),
+        );
+
+        let mut analyses: Vec<(String, SampleAnalysis)> = Vec::new();
+        for (idx, (label, samples)) in takes.iter().enumerate() {
+            let a = self.analyze_sample(samples);
+            if a.voiced_ratio >= 0.03 {
+                analyses.push((label.clone(), a));
+            }
+            let p = 0.05 + 0.15 * ((idx + 1) as f32 / takes.len() as f32);
+            on_progress(p, format!("Этап 1/4: проанализирована запись «{}»", label));
+        }
+
+        if analyses.is_empty() {
+            let msg = "На выбранных записях почти не слышно речи. Запишите 5–15 сек обычного разговора ближе к микрофону.".to_string();
+            vc_core::log_warn("voice-studio", &msg);
+            return Err(msg);
+        }
+
+        let takes_used = analyses.len();
+
+        // Сводные акустические параметры по всем записям пользователя:
+        // - медианный тон F0
+        // - шум фона (медиана)
+        // - самая тихая речь (чтобы шумодав НИКОГДА не резал тихие слова!)
+        let mut f0s: Vec<f32> = analyses.iter().map(|(_, a)| a.median_f0_hz).collect();
+        f0s.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let user_median_f0_hz = f0s[f0s.len() / 2];
+
+        let mut noises: Vec<f32> = analyses.iter().map(|(_, a)| a.noise_floor_db).collect();
+        noises.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let noise_floor_db = noises[noises.len() / 2];
+        let worst_noise_db = *noises.last().unwrap_or(&noise_floor_db);
+
+        let quietest_speech_db = analyses
+            .iter()
+            .map(|(_, a)| a.speech_rms_db)
+            .fold(f32::INFINITY, f32::min);
+        let avg_speech_db =
+            analyses.iter().map(|(_, a)| a.speech_rms_db).sum::<f32>() / (takes_used as f32);
+
+        // Идеальный порог RMS Noise Gate: выше шума фона, но с запасом минимум 11 дБ ниже тихой речи (и не выше -36 дБ)
+        let upper_safe_gate = (quietest_speech_db - 11.0).clamp(-52.0, -36.0);
+        let recommended_gate_db = (worst_noise_db + 4.5).clamp(-52.0, upper_safe_gate);
+
+        let base_pitch: i32 = match target {
+            AutoTuneTarget::Auto => 0,
+            AutoTuneTarget::DeepMale => {
+                (12.0 * (95.0f32 / user_median_f0_hz.max(60.0)).log2())
+                    .round()
+                    .clamp(-12.0, 6.0) as i32
+            }
+            AutoTuneTarget::MidMale => {
+                (12.0 * (128.0f32 / user_median_f0_hz.max(60.0)).log2())
+                    .round()
+                    .clamp(-10.0, 8.0) as i32
+            }
+            AutoTuneTarget::FemaleHigh => {
+                (12.0 * (225.0f32 / user_median_f0_hz.max(60.0)).log2())
+                    .round()
+                    .clamp(-4.0, 12.0) as i32
+            }
+            AutoTuneTarget::Cartoon => {
+                (12.0 * (285.0f32 / user_median_f0_hz.max(60.0)).log2())
+                    .round()
+                    .clamp(0.0, 12.0) as i32
+            }
+        };
+
+        // Встроенный DSP-голос
+        if !matches!(profile.engine, VoiceEngineConfig::RvcOnnx { .. }) {
+            let gain_db = ((-16.0 - avg_speech_db) * 2.0).round() * 0.5;
+            let gain_db = gain_db.clamp(-9.0, 9.0);
+            on_progress(1.0, "Готово!".to_string());
+            let summary = format!(
+                "Проверено записей: {} • Ваш тон: {:.0} Гц • Шум: {:.0} дБ -> Шумодав {:.0} дБ, Громкость {:+.1} дБ",
+                takes_used, user_median_f0_hz, noise_floor_db, recommended_gate_db, gain_db
+            );
+            vc_core::log_info("voice-studio", format!("Автокалибровка DSP '{}': {}", profile.name, summary));
+            return Ok(AutoTuneResult {
+                pitch_semitones: 0,
+                index_rate: 0.5,
+                protect: 0.33,
+                rms_mix_rate: 0.65,
+                gain_db,
+                recommended_gate_db,
+                user_median_f0_hz,
+                noise_floor_db,
+                quality_score: 92,
+                takes_used,
+                summary,
+            });
+        }
+
+        let Some(ref rt) = self.runtime else {
+            return Err("Базовые нейросети RVC не загружены.".to_string());
+        };
+        let asset = VoiceModelAsset::load_with_cache(
+            &self.root_dir,
+            profile,
+            &self.rvc_cfg,
+            &self.gen_cache,
+            &self.idx_cache,
+        )?;
+        let has_index = asset.index.is_some();
+
+        // Берём до 3 самых разных речевых фрагментов из записей для быстрого, но точного зондирования
+        let probe_excerpts: Vec<&[f32]> = analyses
+            .iter()
+            .take(3)
+            .map(|(_, a)| a.voiced_excerpt_16k.as_slice())
+            .collect();
+
+        let eval_audio_quality = |raw_out: &[f32]| -> (f32, f32, f32) {
+            if raw_out.is_empty() {
+                return (-60.0, 1.0, -20.0);
+            }
+            let rms = (raw_out.iter().map(|&x| x * x).sum::<f32>() / raw_out.len() as f32).sqrt();
+            let peak = raw_out.iter().fold(0.0f32, |m, &x| m.max(x.abs()));
+            let clip_ratio =
+                raw_out.iter().filter(|&&x| x.abs() > 0.95).count() as f32 / raw_out.len() as f32;
+            let out_rms_db = if rms < 1e-5 { -60.0 } else { (20.0 * rms.log10()).clamp(-60.0, 0.0) };
+
+            // Оценка резкости/металлизации: доля высокочастотных скачков от сэмпла к сэмплу
+            let mut diff_sq = 0.0f64;
+            for w in raw_out.windows(2) {
+                let d = (w[1] - w[0]) as f64;
+                diff_sq += d * d;
+            }
+            let harshness = ((diff_sq / raw_out.len().max(1) as f64).sqrt() as f32) / rms.max(1e-4);
+
+            let crest = peak / rms.max(1e-4);
+            let crest_pen = (crest - 5.2).abs() * 0.45;
+            let harsh_pen = (harshness - 0.55).max(0.0) * 3.5;
+            let score = -clip_ratio * 35.0 - crest_pen - harsh_pen
+                + if out_rms_db > -30.0 { 3.0 } else { -6.0 };
+            (out_rms_db, clip_ratio, score)
+        };
+
+        // --- ЭТАП 2/4: Подбор тона голоса (pitch_semitones) ---
+        let pitch_candidates: Vec<i32> = if target == AutoTuneTarget::Auto {
+            vec![0, -2, 2]
+        } else {
+            vec![
+                base_pitch,
+                (base_pitch - 2).clamp(-12, 12),
+                (base_pitch + 2).clamp(-12, 12),
+            ]
+        };
+
+        let init_index = if has_index { 0.50 } else { 0.0 };
+        let init_protect = 0.35;
+        let mut rng = FastNormalRng::new(0xA170_701E_1234_5678);
+        let mut best_pitch = base_pitch;
+        let mut best_pitch_score = f32::NEG_INFINITY;
+
+        for (pi, &cand_pitch) in pitch_candidates.iter().enumerate() {
+            let p = 0.22 + 0.32 * (pi as f32 / pitch_candidates.len().max(1) as f32);
+            on_progress(
+                p,
+                format!(
+                    "Этап 2/4: проверяем тон {:+} полут. на {} записях...",
+                    cand_pitch,
+                    probe_excerpts.len()
+                ),
+            );
+            asset.live_params.set_pitch_semitones(cand_pitch);
+            asset.live_params.set_index_rate(init_index);
+            asset.live_params.set_protect(init_protect);
+
+            let mut total_score = 0.0f32;
+            let mut valid = 0usize;
+            for excerpt in &probe_excerpts {
+                if let Ok((mut raw_out, _)) = rt.run_rvc_chunk(excerpt, &asset, &mut rng) {
+                    apply_rms_envelope(excerpt, &mut raw_out, 0.68);
+                    let (_db, _clip, sc) = eval_audio_quality(&raw_out);
+                    total_score += sc;
+                    valid += 1;
+                }
+            }
+            if valid > 0 {
+                let avg_sc = total_score / (valid as f32)
+                    - ((cand_pitch - base_pitch).abs() as f32) * 0.22;
+                if avg_sc > best_pitch_score {
+                    best_pitch_score = avg_sc;
+                    best_pitch = cand_pitch;
+                }
+            }
+        }
+
+        // --- ЭТАП 3/4: Подбор похожести (index_rate) и чёткости дикции (protect) ---
+        let mut best_index = if has_index { 0.50 } else { 0.0 };
+        let mut best_protect = if noise_floor_db > -36.0 { 0.40 } else { 0.35 };
+        if has_index {
+            let pairs = [(0.38f32, 0.42f32), (0.55f32, 0.35f32), (0.72f32, 0.28f32)];
+            let mut best_ip_score = f32::NEG_INFINITY;
+            asset.live_params.set_pitch_semitones(best_pitch);
+
+            for (ii, &(idx_r, prot)) in pairs.iter().enumerate() {
+                let p = 0.56 + 0.24 * (ii as f32 / pairs.len() as f32);
+                on_progress(
+                    p,
+                    format!(
+                        "Этап 3/4: подбираем чистоту дикции (индекс {:.0}%, защита {:.2})...",
+                        idx_r * 100.0,
+                        prot
+                    ),
+                );
+                asset.live_params.set_index_rate(idx_r);
+                asset.live_params.set_protect(prot);
+
+                let mut total_score = 0.0f32;
+                let mut valid = 0usize;
+                for excerpt in &probe_excerpts {
+                    if let Ok((mut raw_out, _)) = rt.run_rvc_chunk(excerpt, &asset, &mut rng) {
+                        apply_rms_envelope(excerpt, &mut raw_out, 0.68);
+                        let (_db, _clip, sc) = eval_audio_quality(&raw_out);
+                        total_score += sc;
+                        valid += 1;
+                    }
+                }
+                if valid > 0 {
+                    // Лёгкий бонус за золотую середину (0.55), чтобы сохранять узнаваемый тембр без хрипа
+                    let timbre_bonus = if (idx_r - 0.55).abs() < 0.05 { 0.25 } else { 0.0 };
+                    let avg_sc = total_score / (valid as f32) + timbre_bonus;
+                    if avg_sc > best_ip_score {
+                        best_ip_score = avg_sc;
+                        best_index = idx_r;
+                        best_protect = prot;
+                    }
+                }
+            }
+        } else {
+            on_progress(0.76, "Этап 3/4: индекс не подключён — используем чистую защиту дикции...".to_string());
+        }
+
+        // --- ЭТАП 4/4: Финальная калибровка громкости по ВСЕМ записям (0% клиппинга!) ---
+        on_progress(
+            0.84,
+            format!("Этап 4/4: выравниваем громкость по {} записям...", takes_used),
+        );
+        let best_rms_mix = 0.68f32;
+        asset.live_params.set_pitch_semitones(best_pitch);
+        asset.live_params.set_index_rate(best_index);
+        asset.live_params.set_protect(best_protect);
+
+        let mut rms_dbs = Vec::new();
+        let mut max_peak = 0.0f32;
+        let mut max_clip_ratio = 0.0f32;
+        for (_, a) in &analyses {
+            if let Ok((mut raw_out, _)) = rt.run_rvc_chunk(&a.voiced_excerpt_16k, &asset, &mut rng)
+            {
+                apply_rms_envelope(&a.voiced_excerpt_16k, &mut raw_out, best_rms_mix);
+                if !raw_out.is_empty() {
+                    let (db, clip, _) = eval_audio_quality(&raw_out);
+                    let pk = raw_out.iter().fold(0.0f32, |m, &x| m.max(x.abs()));
+                    rms_dbs.push(db);
+                    max_peak = max_peak.max(pk);
+                    max_clip_ratio = max_clip_ratio.max(clip);
+                }
+            }
+        }
+
+        let avg_out_db = if rms_dbs.is_empty() {
+            -18.0
+        } else {
+            rms_dbs.iter().sum::<f32>() / (rms_dbs.len() as f32)
+        };
+        // Цель -16 dBFS, но ограничиваем сверху так, чтобы пик на самой громкой записи не превышал -1.5 dBFS!
+        let headroom_limit_db = if max_peak > 1e-4 {
+            (-1.5 - 20.0 * max_peak.log10()).clamp(-12.0, 12.0)
+        } else {
+            9.0
+        };
+        let raw_gain = (-16.0 - avg_out_db).min(headroom_limit_db).clamp(-9.0, 9.0);
+        let rec_gain_db = (raw_gain * 2.0).round() * 0.5;
+
+        // Итоговая оценка качества 0..100
+        let snr_db = (avg_speech_db - noise_floor_db).clamp(0.0, 45.0);
+        let snr_pts = (snr_db / 30.0).min(1.0) * 35.0;
+        let clip_pts = (1.0 - (max_clip_ratio * 20.0).min(1.0)) * 35.0;
+        let takes_pts = ((takes_used as f32).min(3.0) / 3.0) * 15.0;
+        let base_pts = 15.0;
+        let quality_score = (snr_pts + clip_pts + takes_pts + base_pts).round().clamp(45.0, 99.0) as u8;
+
+        on_progress(1.0, "Идеальные настройки подобраны!".to_string());
+
+        let summary = format!(
+            "Проанализировано записей: {} • Ваш тон: {:.0} Гц • Фон: {:.0} дБ -> Тон {:+} полут., Похожесть {:.0}%, Дикция {:.2}, Громкость {:+.1} дБ, Шумодав {:.0} дБ",
+            takes_used,
+            user_median_f0_hz,
+            noise_floor_db,
+            best_pitch,
+            best_index * 100.0,
+            best_protect,
+            rec_gain_db,
+            recommended_gate_db
+        );
+        vc_core::log_info(
+            "voice-studio",
+            format!(
+                "Автокалибровка '{}' (оценка {}/100): {}",
+                profile.name, quality_score, summary
+            ),
+        );
+
+        Ok(AutoTuneResult {
+            pitch_semitones: best_pitch,
+            index_rate: best_index,
+            protect: best_protect,
+            rms_mix_rate: best_rms_mix,
+            gain_db: rec_gain_db,
+            recommended_gate_db,
+            user_median_f0_hz,
+            noise_floor_db,
+            quality_score,
+            takes_used,
+            summary,
+        })
+    }
+}
+impl ProcessorFactory for RvcProcessorFactory {
+    fn build(&self, profile: &VoiceProfile) -> Box<dyn VoiceProcessor> {
+        match &profile.engine {
+            VoiceEngineConfig::BuiltinDsp { .. } => self.fallback.build(profile),
+            VoiceEngineConfig::RvcOnnx { .. } => {
+                let Some(ref rt) = self.runtime else {
+                    eprintln!(
+                        "[rvc-engine] Базовые модели не загружены — для '{}' используется заглушка.",
+                        profile.name
+                    );
+                    return self.fallback.build(profile);
+                };
+
+                match VoiceModelAsset::load_with_cache(&self.root_dir, profile, &self.rvc_cfg, &self.gen_cache, &self.idx_cache) {
+                    Ok(asset) => {
+                        if !rt.has_encoder(asset.phone_dim) {
+                            eprintln!(
+                                "[rvc-engine] Отсутствует ContentVec энкодер ({}-dim) для '{}' — используется заглушка.",
+                                asset.phone_dim, profile.name
+                            );
+                            return self.fallback.build(profile);
+                        }
+                        Box::new(RvcVoiceProcessor::new(Arc::clone(rt), Arc::new(asset)))
+                    }
+                    Err(err) => {
+                        vc_core::log_error("rvc-engine", format!("Не удалось загрузить модель голоса '{}'", profile.name), Some(err.clone()));
+                        eprintln!(
+                            "[rvc-engine] Не удалось загрузить голос '{}': {} — используется заглушка.",
+                            profile.name, err
+                        );
+                        self.fallback.build(profile)
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn resolve_path(root: &Path, raw: &str) -> PathBuf {
+    let p = Path::new(raw);
+    if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        root.join(p)
+    }
+}

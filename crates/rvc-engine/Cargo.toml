@@ -1,0 +1,15 @@
+[package]
+name = "rvc-engine"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "rvc-bench"
+path = "src/bin/rvc_bench.rs"
+
+[dependencies]
+vc-core = { path = "../vc-core" }
+ort = { workspace = true }
+rustfft = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }

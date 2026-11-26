@@ -1,0 +1,15 @@
+[package]
+name = "vc-ui"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+vc-core = { path = "../vc-core" }
+rvc-engine = { path = "../rvc-engine" }
+eframe = { workspace = true }
+rfd = { workspace = true }
+tray-icon = { workspace = true }
+global-hotkey = { workspace = true }
+image = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }

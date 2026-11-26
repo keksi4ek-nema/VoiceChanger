@@ -1,0 +1,47 @@
+{
+  "version": 1,
+  "repo_url": "https://github.com/keksi4ek-nema/VoiceChanger",
+  "converter_zip_url": "https://github.com/keksi4ek-nema/VoiceChanger/releases/download/v1.0.0/rvc-converter-addon-v1.zip",
+  "base_models": [
+    {
+      "filename": "vec-768-layer-12.onnx",
+      "name": "ContentVec v2 (энкодер речи)",
+      "description": "Базовый модуль извлечения речи для реалистичных голосов.",
+      "size_mb": 360.0,
+      "url": "https://github.com/keksi4ek-nema/VoiceChanger/releases/download/v1.0.0/vec-768-layer-12.onnx"
+    },
+    {
+      "filename": "rmvpe.onnx",
+      "name": "RMVPE (детектор интонации)",
+      "description": "Модуль точного определения интонации и высоты голоса.",
+      "size_mb": 173.0,
+      "url": "https://github.com/keksi4ek-nema/VoiceChanger/releases/download/v1.0.0/rmvpe.onnx"
+    }
+  ],
+  "voices": [
+    {
+      "id": "zhirinovsky",
+      "name": "Жириновский",
+      "description": "Харизматичный мужской голос с выразительными интонациями. Подходит для игр, Discord и общения.",
+      "tech_details": "RVC v2 FP16 (DirectML GPU) + индекс тембра .vcidx",
+      "author": "keksi4ek-nema",
+      "size_mb": 68.0,
+      "model_url": "https://github.com/keksi4ek-nema/VoiceChanger/releases/download/v1.0.0/voice-zhirinovsky-v1.zip",
+      "index_url": null,
+      "meta_url": null,
+      "icon_url": null,
+      "pitch_semitones": 0,
+      "index_rate": 0.55,
+      "protect": 0.35,
+      "sample_rate": 48000,
+      "version": "v2",
+      "has_f0": true,
+      "tags": [
+        "rvc-v2",
+        "fp16",
+        "male",
+        "ru"
+      ]
+    }
+  ]
+}

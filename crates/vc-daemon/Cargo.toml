@@ -1,0 +1,11 @@
+[package]
+name = "vc-daemon"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+vc-core = { path = "../vc-core" }
+rvc-engine = { path = "../rvc-engine" }
+tray-icon = { workspace = true }
+global-hotkey = { workspace = true }
+image = { workspace = true }

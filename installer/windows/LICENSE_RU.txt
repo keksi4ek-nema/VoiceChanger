@@ -1,0 +1,67 @@
+﻿ЛИЦЕНЗИОННОЕ СОГЛАШЕНИЕ VOICECHANGE MANAGER
+
+Перед установкой и использованием программы VoIceChange Manager (далее — «Программа»)
+пожалуйста, внимательно ознакомьтесь с условиями настоящего соглашения.
+
+1. Общие положения и права пользователя
+• Автор и правообладатель Программы: keksi4ek-nema (© 2026).
+• Программа является бесплатным приложением с открытым исходным кодом и
+  распространяется по международной открытой лицензии MIT (полный текст приведён в
+  разделе 6 ниже).
+• Вы вправе бесплатно устанавливать, использовать, копировать и модифицировать
+  Программу для личных и иных законных целей при сохранении уведомления об авторстве.
+
+2. Допустимое использование и ответственность пользователя
+• Программа предназначена для личного, игрового, творческого и образовательного
+  общения с изменением голоса в реальном времени.
+• Запрещается использовать Программу для мошенничества, клеветы, вымогательства,
+  обхода голосовой биометрии и любых действий, нарушающих законодательство.
+• Всю ответственность за выбранные и загружаемые голосовые модели, а также за
+  создаваемый с их помощью звук несёт исключительно пользователь.
+
+3. Отсутствие гарантий
+• Программа предоставляется по принципу «КАК ЕСТЬ» (AS IS), без каких-либо явных
+  или подразумеваемых гарантий. Автор не несёт ответственности за любой прямой
+  или косвенный ущерб, связанный с использованием Программы.
+
+4. Автономность и приватность
+• Программа работает полностью автономно на вашем компьютере: интернет для работы
+  изменения голоса не требуется, никакие персональные данные или телеметрия не собираются.
+• Подключение к сети выполняется только по вашему явному нажатию (обновление списка
+  дополнений, скачивание выбранных голосов или загрузка стороннего аудиодрайвера).
+
+5. Сторонний компонент: VB-Audio Virtual Cable (Windows)
+• Для передачи изменённого голоса в игры и мессенджеры на Windows используется
+  сторонний драйвер VB-Audio Virtual Cable (© Vincent Burel / VB-Audio Software).
+• VB-Audio Virtual Cable НЕ входит в состав данного установщика и НЕ покрывается
+  лицензией VoIceChange.
+• Данный драйвер распространяется VB-Audio Software по модели Donationware:
+  он бесплатен для личного использования; для коммерческого применения требуются
+  лицензии VB-Audio.
+• Официальный сайт и полные условия лицензирования VB-Audio:
+  https://vb-audio.com/Cable/
+  https://vb-audio.com/Services/licensing.htm
+
+6. Полный текст открытой лицензии на исходный код (MIT License)
+--------------------------------------------------------------------
+MIT License
+
+Copyright (c) 2026 keksi4ek-nema
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

@@ -1,0 +1,38 @@
+# Rust build artifacts
+/target
+**/*.rs.bk
+Cargo.lock
+
+# Release packaging output & local helper scripts (not for GitHub repo)
+/dist/
+/scripts/
+/*.zip
+/README_STAGE*.md
+
+# Third-party drivers (NEVER commit VB-Cable binaries!)
+/tools/vbcable/
+
+# Local Python converter virtual environments
+/tools/rvc-converter/venv/
+**/__pycache__/
+*.pyc
+
+# Large neural network weights (publish via GitHub Releases instead!)
+/models/base/*.onnx
+/models/voices/
+
+# Local user configs, voice tests, diagnostic logs & runtime state
+# (clean default config/*.yaml is generated automatically on first launch)
+/config/
+/logs/
+/assets/icons/*.png
+/assets/icons/*.jpg
+/assets/icons/*.jpeg
+
+# OS / IDE clutter
+.DS_Store
+Thumbs.db
+*.log
+*.tmp
+*.bak
+.vscode/
