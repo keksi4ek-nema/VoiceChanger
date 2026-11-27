@@ -1,0 +1,98 @@
+name: Build Windows Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version label for test build (e.g. 1.0.1-rc1)'
+        required: false
+        default: '1.0.0-test'
+
+permissions:
+  contents: write
+
+jobs:
+  release-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Determine release version
+        id: meta
+        shell: pwsh
+        run: |
+          if ("${{ github.ref_type }}" -eq "tag") {
+            $ver = "${{ github.ref_name }}".TrimStart('v')
+            $isTag = "true"
+          } else {
+            $ver = "${{ github.event.inputs.version }}".Trim()
+            if ([string]::IsNullOrWhiteSpace($ver)) { $ver = "1.0.0-test" }
+            $isTag = "false"
+          }
+          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "is_tag=$isTag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          Write-Host "Version: $ver (is_tag=$isTag)"
+
+      - name: Install Rust toolchain (with clippy)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.toml', '**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: Clippy (zero warnings policy)
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Run workspace unit tests
+        run: cargo test --workspace --locked
+
+      - name: Build Windows installer package
+        shell: powershell
+        run: |
+          powershell -ExecutionPolicy Bypass -File .\.github\scripts\build-windows-release.ps1 -Version "${{ steps.meta.outputs.version }}"
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: VoIceChange-v${{ steps.meta.outputs.version }}-win64
+          path: |
+            dist/VoIceChange-v${{ steps.meta.outputs.version }}-win64-installer.zip
+            dist/VoIceChange-Setup-${{ steps.meta.outputs.version }}-win64.exe
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+
+      - name: Create or update Draft GitHub Release (tags only)
+        if: steps.meta.outputs.is_tag == 'true'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $ver = "${{ steps.meta.outputs.version }}"
+          $files = @(
+            "dist/VoIceChange-v$ver-win64-installer.zip",
+            "dist/VoIceChange-Setup-$ver-win64.exe",
+            "dist/SHA256SUMS.txt"
+          ) | Where-Object { Test-Path $_ }
+
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag @files --clobber
+          } else {
+            gh release create $tag @files --draft --title "VoIceChange Manager $tag (Windows x64)" --generate-notes
+          }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
