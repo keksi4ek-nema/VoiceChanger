@@ -38,7 +38,7 @@ impl RmvpeMelExtractor {
 
         let mut cents_mapping = [0.0f32; RMVPE_N_BINS];
         for (i, slot) in cents_mapping.iter_mut().enumerate() {
-            *slot = 20.0 * (i as f32) + 1997.3794084376191;
+            *slot = 20.0 * (i as f32) + 1_997.379_4;
         }
 
         Self {
@@ -71,7 +71,7 @@ impl RmvpeMelExtractor {
         }
 
         let raw_frames = n / RMVPE_HOP + 1;
-        let padded_frames = ((raw_frames + 31) / 32) * 32;
+        let padded_frames = raw_frames.div_ceil(32) * 32;
         let n_freqs = RMVPE_N_FFT / 2 + 1;
 
         let mut mel_out = vec![1e-5f32.ln(); RMVPE_N_MELS * padded_frames];
@@ -120,7 +120,7 @@ impl RmvpeMelExtractor {
         let mut f0 = vec![0.0f32; target_frames];
         let avail_frames = hidden.len() / RMVPE_N_BINS;
 
-        for t in 0..target_frames {
+        for (t, f0_slot) in f0.iter_mut().enumerate() {
             let src_t = t.min(avail_frames.saturating_sub(1));
             let row = &hidden[src_t * RMVPE_N_BINS..(src_t + 1) * RMVPE_N_BINS];
 
@@ -134,7 +134,7 @@ impl RmvpeMelExtractor {
             }
 
             if best_val <= threshold {
-                f0[t] = 0.0;
+                *f0_slot = 0.0;
                 continue;
             }
 
@@ -150,10 +150,16 @@ impl RmvpeMelExtractor {
 
             if sum > 1e-8 {
                 let cent = prod / sum;
-                f0[t] = 10.0 * 2.0f32.powf(cent / 1200.0);
+                *f0_slot = 10.0 * 2.0f32.powf(cent / 1200.0);
             }
         }
         f0
+    }
+}
+
+impl Default for RmvpeMelExtractor {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -167,7 +173,7 @@ pub fn estimate_f0_yin(audio_16k: &[f32], target_frames: usize) -> Vec<f32> {
     let mut diff = vec![0.0f32; max_tau + 1];
     let mut cmnd = vec![0.0f32; max_tau + 1];
 
-    for t in 0..target_frames {
+    for (t, f0_slot) in f0.iter_mut().enumerate() {
         let center = t * hop;
         let start = center.saturating_sub(win / 2);
         if start + win > audio_16k.len() {
@@ -216,7 +222,7 @@ pub fn estimate_f0_yin(audio_16k: &[f32], target_frames: usize) -> Vec<f32> {
         if let Some(tau) = tau_found {
             let freq = (RMVPE_SR as f32) / (tau as f32);
             if (50.0..=1100.0).contains(&freq) {
-                f0[t] = freq;
+                *f0_slot = freq;
             }
         }
     }

@@ -81,8 +81,8 @@ fn read_wav_pcm16(path: &Path) -> Result<Vec<f32>, String> {
         let data_end = (data_start + chunk_len).min(bytes.len());
         if chunk_id == b"data" {
             let mut out = Vec::with_capacity((data_end - data_start) / 2);
-            for pair in bytes[data_start..data_end].chunks_exact(2) {
-                let s = i16::from_le_bytes([pair[0], pair[1]]) as f32 / 32768.0;
+            for &pair in bytes[data_start..data_end].as_chunks::<2>().0 {
+                let s = i16::from_le_bytes(pair) as f32 / 32768.0;
                 out.push(s);
             }
             return Ok(out);
@@ -834,13 +834,12 @@ mod winmm_studio {
                         if rec_bytes >= 2 {
                             let mut peak = 0.0f32;
                             if let Ok(mut out) = samples.lock() {
-                                for pair in bufs[i][..rec_bytes].chunks_exact(2) {
+                                for &pair in bufs[i][..rec_bytes].as_chunks::<2>().0 {
                                     if out.len() >= MAX_RECORD_SAMPLES {
                                         reached_limit = true;
                                         break;
                                     }
-                                    let s =
-                                        i16::from_le_bytes([pair[0], pair[1]]) as f32 / 32768.0;
+                                    let s = i16::from_le_bytes(pair) as f32 / 32768.0;
                                     peak = peak.max(s.abs());
                                     out.push(s);
                                 }

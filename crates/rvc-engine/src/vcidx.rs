@@ -122,7 +122,7 @@ impl VcIndex {
             file.read_exact(&mut c_bytes)
                 .map_err(|e| format!("Ошибка чтения центроидов {}: {}", path.display(), e))?;
             centroids = c_bytes
-                .chunks_exact(4)
+                .as_chunks::<4>().0.iter()
                 .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
                 .collect();
 
@@ -130,7 +130,7 @@ impl VcIndex {
             file.read_exact(&mut o_bytes)
                 .map_err(|e| format!("Ошибка чтения смещений {}: {}", path.display(), e))?;
             offsets = o_bytes
-                .chunks_exact(4)
+                .as_chunks::<4>().0.iter()
                 .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
                 .collect();
             // Таблица смещений кластеров обязана быть неубывающей и не выходить за число векторов,
@@ -146,7 +146,7 @@ impl VcIndex {
         file.read_exact(&mut v_bytes)
             .map_err(|e| format!("Ошибка чтения векторов {}: {}", path.display(), e))?;
         let vectors_f16: Vec<u16> = v_bytes
-            .chunks_exact(2)
+            .as_chunks::<2>().0.iter()
             .map(|b| u16::from_le_bytes([b[0], b[1]]))
             .collect();
 
@@ -195,11 +195,11 @@ impl VcIndex {
 
         let mut out = vec![0.0f32; frames * dim];
         if worker_count <= 1 {
-            self.blend_range(feats, &mut out, 0, frames, rate, probe_count, lut);
+            self.blend_range(feats, &mut out, 0..frames, rate, probe_count, lut);
             return out;
         }
 
-        let frames_per_worker = (frames + worker_count - 1) / worker_count;
+        let frames_per_worker = frames.div_ceil(worker_count);
         thread::scope(|scope| {
             let mut remaining = out.as_mut_slice();
             let mut start_frame = 0usize;
@@ -209,7 +209,7 @@ impl VcIndex {
                 remaining = rest;
                 let s_f = start_frame;
                 scope.spawn(move || {
-                    self.blend_range(feats, chunk_out, s_f, take_frames, rate, probe_count, lut);
+                    self.blend_range(feats, chunk_out, s_f..s_f + take_frames, rate, probe_count, lut);
                 });
                 start_frame += take_frames;
             }
@@ -222,13 +222,14 @@ impl VcIndex {
         &self,
         feats: &[f32],
         out_chunk: &mut [f32],
-        start_frame: usize,
-        count: usize,
+        frame_range: std::ops::Range<usize>,
         rate: f32,
         probe_count: usize,
         lut: &[f32; 65536],
     ) {
         const K: usize = 8;
+        let start_frame = frame_range.start;
+        let count = frame_range.len();
         let dim = self.dim;
         let inv_rate = 1.0 - rate;
 
@@ -266,9 +267,9 @@ impl VcIndex {
                             top_k[worst_pos] = (d, vec_idx);
                             let mut new_worst_pos = 0;
                             let mut new_worst_dist = top_k[0].0;
-                            for j in 1..K {
-                                if top_k[j].0 > new_worst_dist {
-                                    new_worst_dist = top_k[j].0;
+                            for (j, &(dist, _)) in top_k.iter().enumerate().skip(1) {
+                                if dist > new_worst_dist {
+                                    new_worst_dist = dist;
                                     new_worst_pos = j;
                                 }
                             }
@@ -285,9 +286,9 @@ impl VcIndex {
                         top_k[worst_pos] = (d, vec_idx);
                         let mut new_worst_pos = 0;
                         let mut new_worst_dist = top_k[0].0;
-                        for j in 1..K {
-                            if top_k[j].0 > new_worst_dist {
-                                new_worst_dist = top_k[j].0;
+                        for (j, &(dist, _)) in top_k.iter().enumerate().skip(1) {
+                            if dist > new_worst_dist {
+                                new_worst_dist = dist;
                                 new_worst_pos = j;
                             }
                         }

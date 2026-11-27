@@ -143,10 +143,8 @@ impl Sha256 {
             tail.push(0);
         }
         tail.extend_from_slice(&bit_len.to_be_bytes());
-        for chunk in tail.chunks_exact(64) {
-            let mut block = [0u8; 64];
-            block.copy_from_slice(chunk);
-            compress(&mut self.state, &block);
+        for block in tail.as_chunks::<64>().0 {
+            compress(&mut self.state, block);
         }
 
         let mut out = [0u8; 32];

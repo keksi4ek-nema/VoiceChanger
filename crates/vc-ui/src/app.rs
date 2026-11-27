@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, CursorIcon, Order, Pos2, Rect, Rounding, Sense, Stroke, Vec2};
@@ -33,7 +33,7 @@ use crate::voice_studio::{
     spawn_auto_calibrate_multi_job, AutoTuneJobState, SavedStudioTake, StudioPlayer, VoiceRecorder,
     MAX_RECORD_SECS, MAX_SAVED_TAKES, SITUATION_PRESETS,
 };
-use crate::tray_service::{TrayServiceHandle, TrayUiEvent};
+use crate::tray_service::{TrayRefreshState, TrayServiceHandle, TrayUiEvent};
 use crate::vbcable::{
     save_watchdog_restore_target, spawn_mic_watchdog, spawn_vbcable_installer,
     spawn_vbcable_installer_from_file, VbCableInstallState,
@@ -176,6 +176,175 @@ impl DragPayload {
     }
 }
 
+enum EngineLoadTask {
+    SetSlot {
+        slot_number: usize,
+        profile: Option<VoiceProfile>,
+        activate_after: bool,
+        show_hud: bool,
+        notice_ok: Option<(String, Color32)>,
+    },
+    ApplyTemplate {
+        template: PoolTemplate,
+        voices: HashMap<String, VoiceProfile>,
+        notice_ok: Option<(String, Color32)>,
+    },
+    SelectSlot {
+        slot_number: usize,
+        show_hud: bool,
+    },
+}
+
+struct EngineLoadResult {
+    snap: Result<EngineSnapshot, String>,
+    activated_slot: Option<usize>,
+    show_hud: bool,
+    notice_ok: Option<(String, Color32)>,
+    notice_err: Option<String>,
+}
+
+/// Очередь фоновой загрузки RVC-моделей и переключения наборов (строго FIFO, без фриза UI).
+struct EngineLoader {
+    tx: Option<mpsc::Sender<EngineLoadTask>>,
+    rx: mpsc::Receiver<EngineLoadResult>,
+    pending: Arc<AtomicUsize>,
+    active_label: Arc<Mutex<String>>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl EngineLoader {
+    fn start(engine: Arc<VoiceEngine>, ctx: egui::Context) -> Self {
+        let (task_tx, task_rx) = mpsc::channel::<EngineLoadTask>();
+        let (res_tx, res_rx) = mpsc::channel::<EngineLoadResult>();
+        let pending = Arc::new(AtomicUsize::new(0));
+        let active_label = Arc::new(Mutex::new(String::new()));
+        let pending_bg = Arc::clone(&pending);
+        let label_bg = Arc::clone(&active_label);
+
+        let worker = std::thread::Builder::new()
+            .name("vc-model-loader".to_string())
+            .spawn(move || {
+                while let Ok(task) = task_rx.recv() {
+                    let result = match task {
+                        EngineLoadTask::SetSlot {
+                            slot_number,
+                            profile,
+                            activate_after,
+                            show_hud,
+                            notice_ok,
+                        } => match engine.set_slot(slot_number, profile) {
+                            Ok(mut snap) => {
+                                let activated_slot = if activate_after {
+                                    let s = engine.select_slot(slot_number);
+                                    if s.is_some() {
+                                        snap = engine.snapshot();
+                                    }
+                                    s
+                                } else {
+                                    None
+                                };
+                                EngineLoadResult {
+                                    snap: Ok(snap),
+                                    activated_slot,
+                                    show_hud,
+                                    notice_ok,
+                                    notice_err: None,
+                                }
+                            }
+                            Err(err) => EngineLoadResult {
+                                snap: Err(err.to_string()),
+                                activated_slot: None,
+                                show_hud: false,
+                                notice_ok: None,
+                                notice_err: Some("Не удалось обновить голос.".to_string()),
+                            },
+                        },
+                        EngineLoadTask::ApplyTemplate {
+                            template,
+                            voices,
+                            notice_ok,
+                        } => {
+                            let snap = engine.apply_template(template, voices);
+                            EngineLoadResult {
+                                snap: Ok(snap),
+                                activated_slot: None,
+                                show_hud: false,
+                                notice_ok,
+                                notice_err: None,
+                            }
+                        }
+                        EngineLoadTask::SelectSlot {
+                            slot_number,
+                            show_hud,
+                        } => {
+                            let activated_slot = engine.select_slot(slot_number);
+                            EngineLoadResult {
+                                snap: Ok(engine.snapshot()),
+                                activated_slot,
+                                show_hud,
+                                notice_ok: None,
+                                notice_err: None,
+                            }
+                        }
+                    };
+                    let _ = res_tx.send(result);
+                    let rem = pending_bg.fetch_sub(1, Ordering::AcqRel).saturating_sub(1);
+                    if rem == 0 {
+                        let _ = label_bg.lock().map(|mut g| g.clear());
+                    }
+                    ctx.request_repaint();
+                }
+            })
+            .ok();
+
+        Self {
+            tx: Some(task_tx),
+            rx: res_rx,
+            pending,
+            active_label,
+            worker,
+        }
+    }
+
+    fn enqueue(&self, label: impl Into<String>, task: EngineLoadTask) {
+        if let Some(tx) = &self.tx {
+            let _ = self.active_label.lock().map(|mut g| *g = label.into());
+            self.pending.fetch_add(1, Ordering::AcqRel);
+            if tx.send(task).is_err() {
+                self.pending.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+    }
+
+    fn is_busy(&self) -> bool {
+        self.pending.load(Ordering::Acquire) > 0
+    }
+
+    fn current_label(&self) -> String {
+        self.active_label
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    fn try_recv(&self) -> Option<EngineLoadResult> {
+        self.rx.try_recv().ok()
+    }
+
+    fn shutdown(&mut self) {
+        self.tx.take();
+        if let Some(h) = self.worker.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+impl Drop for EngineLoader {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
 pub struct VoiceChangeApp {
     store: ConfigStore,
     configs: LoadedConfigs,
@@ -222,6 +391,7 @@ pub struct VoiceChangeApp {
     file_textures: HashMap<String, Option<egui::TextureHandle>>,
     builtin_textures: HashMap<BuiltinIcon, egui::TextureHandle>,
 
+    model_loader: EngineLoader,
     flight_stop: Arc<AtomicBool>,
     flight_worker: Option<std::thread::JoinHandle<()>>,
     status_banner: Option<(String, Color32, Instant)>,
@@ -264,9 +434,11 @@ impl VoiceChangeApp {
         let onboarding_open = !configs.app.onboarding_completed;
         let saved_takes = load_saved_takes(store.root_dir());
         let first_take_id = saved_takes.first().map(|t| t.id.clone());
-        let mut init_studio = VoiceStudioState::default();
-        init_studio.takes = saved_takes;
-        init_studio.selected_take_id = first_take_id;
+        let init_studio = VoiceStudioState {
+            takes: saved_takes,
+            selected_take_id: first_take_id,
+            ..Default::default()
+        };
 
         let physical_mics = vc_core::list_physical_microphones();
         let cable_endpoints = vc_core::find_vbcable_endpoints();
@@ -276,6 +448,7 @@ impl VoiceChangeApp {
         let converter_addon_status = check_converter_status(store.root_dir(), false);
         let base_models_present = check_base_models_present(store.root_dir());
 
+        let model_loader = EngineLoader::start(Arc::clone(&engine), cc.egui_ctx.clone());
         let flight_stop = Arc::new(AtomicBool::new(false));
         let flight_worker = spawn_flight_recorder_thread(
             Arc::clone(&engine),
@@ -324,6 +497,7 @@ impl VoiceChangeApp {
             default_mic_switched: false,
             file_textures: HashMap::new(),
             builtin_textures: HashMap::new(),
+            model_loader,
             flight_stop,
             flight_worker,
             status_banner: None,
@@ -846,17 +1020,13 @@ impl VoiceChangeApp {
         self.engine
             .update_noise_gate(self.configs.app.noise_gate.clone());
         let active_tpl = self.configs.active_template();
-        self.snapshot = self
-            .engine
-            .apply_template(active_tpl, self.configs.voice_map());
-        self.sync_tray(false, None);
+        let notice = (!silent_notice)
+            .then(|| ("Настройки модели сохранены и применены!".to_string(), STATUS_OK));
+        self.enqueue_apply_template(active_tpl, "Применяются настройки голоса...", notice);
         vc_core::log_info(
             "voice-studio",
             format!("Идеальные настройки студии сохранены в профиль '{}'.", vid),
         );
-        if !silent_notice {
-            self.notify("Настройки модели сохранены и применены!", STATUS_OK);
-        }
     }
     fn hide_to_tray(&mut self) {
         self.stop_self_monitor();
@@ -882,15 +1052,15 @@ impl VoiceChangeApp {
     }
 
     fn sync_tray(&self, show_hud: bool, play_slot_cue: Option<usize>) {
-        self.tray_service.refresh_state(
-            self.snapshot.clone(),
-            self.configs.templates.clone(),
-            self.configs.voice_map(),
-            self.configs.app.audio_cue.enabled,
-            self.configs.app.hud_overlay,
+        self.tray_service.refresh_state(TrayRefreshState {
+            snap: self.snapshot.clone(),
+            templates: self.configs.templates.clone(),
+            voices: self.configs.voice_map(),
+            audio_cue_enabled: self.configs.app.audio_cue.enabled,
+            hud_enabled: self.configs.app.hud_overlay,
             show_hud,
             play_slot_cue,
-        );
+        });
     }
 
     fn active_voice_name(&self) -> String {
@@ -915,6 +1085,16 @@ impl VoiceChangeApp {
     }
 
     fn activate_slot(&mut self, slot_number: usize, show_hud: bool) {
+        if self.model_loader.is_busy() {
+            self.model_loader.enqueue(
+                "Переключение голоса...",
+                EngineLoadTask::SelectSlot {
+                    slot_number,
+                    show_hud,
+                },
+            );
+            return;
+        }
         if let Some(slot) = self.engine.select_slot(slot_number) {
             if slot > 1 {
                 self.last_voice_slot = slot;
@@ -925,26 +1105,32 @@ impl VoiceChangeApp {
     }
 
     fn select_voice_by_id(&mut self, voice_id: &str, show_hud: bool) {
-        if let Some(slot) = self
-            .snapshot
+        if let Some(idx) = self
+            .configs
+            .active_template()
             .slots
             .iter()
-            .find(|s| s.voice_id.as_deref() == Some(voice_id))
-            .map(|s| s.slot_number)
+            .position(|s| s.as_deref() == Some(voice_id))
         {
-            self.activate_slot(slot, show_hud);
+            self.activate_slot(idx + 2, show_hud);
             return;
         }
 
         let target_slot = self
-            .snapshot
+            .configs
+            .active_template()
             .slots
             .iter()
-            .find(|s| !s.is_original && s.voice_id.is_none())
-            .map(|s| s.slot_number)
+            .position(|s| s.is_none())
+            .map(|idx| idx + 2)
             .unwrap_or(5);
-        self.set_active_template_slot(target_slot, Some(voice_id.to_string()), false);
-        self.activate_slot(target_slot, show_hud);
+        self.set_active_template_slot_inner(
+            target_slot,
+            Some(voice_id.to_string()),
+            false,
+            true,
+            show_hud,
+        );
     }
 
     fn toggle_power(&mut self) {
@@ -1011,6 +1197,22 @@ impl VoiceChangeApp {
         }
     }
 
+    fn enqueue_apply_template(
+        &self,
+        tpl: PoolTemplate,
+        label: impl Into<String>,
+        notice_ok: Option<(String, Color32)>,
+    ) {
+        self.model_loader.enqueue(
+            label,
+            EngineLoadTask::ApplyTemplate {
+                template: tpl,
+                voices: self.configs.voice_map(),
+                notice_ok,
+            },
+        );
+    }
+
     fn apply_template_by_id(&mut self, tpl_id: &str) {
         if let Some(tpl) = self
             .configs
@@ -1021,11 +1223,11 @@ impl VoiceChangeApp {
         {
             self.configs.app.active_template_id = tpl.id.clone();
             self.save_app_logged();
-            self.snapshot = self.engine.apply_template(tpl, self.configs.voice_map());
-            self.sync_tray(false, None);
-            self.notify(
-                format!("Выбран набор «{}»", self.snapshot.template_name),
-                ACCENT,
+            let tpl_name = tpl.name.clone();
+            self.enqueue_apply_template(
+                tpl,
+                format!("Загружается набор «{}»...", tpl_name),
+                Some((format!("Выбран набор «{}»", tpl_name), ACCENT)),
             );
         }
     }
@@ -1035,6 +1237,17 @@ impl VoiceChangeApp {
         slot_number: usize,
         voice_id: Option<String>,
         show_notice: bool,
+    ) {
+        self.set_active_template_slot_inner(slot_number, voice_id, show_notice, false, false);
+    }
+
+    fn set_active_template_slot_inner(
+        &mut self,
+        slot_number: usize,
+        voice_id: Option<String>,
+        show_notice: bool,
+        activate_after: bool,
+        show_hud: bool,
     ) {
         if !(2..=5).contains(&slot_number) {
             return;
@@ -1059,16 +1272,21 @@ impl VoiceChangeApp {
                 .find(|v| v.id == id)
                 .cloned()
         });
-        match self.engine.set_slot(slot_number, profile) {
-            Ok(snap) => {
-                self.snapshot = snap;
-                self.sync_tray(false, None);
-                if show_notice {
-                    self.notify("Активный набор обновлён.", STATUS_OK);
-                }
-            }
-            Err(_) => self.notify("Не удалось обновить голос.", STATUS_ERR),
-        }
+        let label = match &profile {
+            Some(p) => format!("Загружается голос «{}»...", p.name),
+            None => "Освобождается слот голоса...".to_string(),
+        };
+        let notice_ok = show_notice.then(|| ("Активный набор обновлён.".to_string(), STATUS_OK));
+        self.model_loader.enqueue(
+            label,
+            EngineLoadTask::SetSlot {
+                slot_number,
+                profile,
+                activate_after,
+                show_hud,
+                notice_ok,
+            },
+        );
     }
 
     /// Перетаскивание голоса из библиотеки в слот `target_idx` (0..4):
@@ -1244,6 +1462,32 @@ impl VoiceChangeApp {
     }
 
     fn poll_background_events(&mut self, ctx: &egui::Context) {
+        while let Some(res) = self.model_loader.try_recv() {
+            match res.snap {
+                Ok(snap) => {
+                    self.snapshot = snap;
+                    if let Some(slot) = res.activated_slot {
+                        if slot > 1 {
+                            self.last_voice_slot = slot;
+                        }
+                        self.sync_tray(res.show_hud, Some(slot));
+                    } else {
+                        self.sync_tray(false, None);
+                    }
+                    if let Some((msg, col)) = res.notice_ok {
+                        self.notify(msg, col);
+                    }
+                }
+                Err(err) => {
+                    vc_core::log_error("engine", "Ошибка фоновой загрузки голоса", Some(err));
+                    let msg = res
+                        .notice_err
+                        .unwrap_or_else(|| "Не удалось обновить голос.".to_string());
+                    self.notify(msg, STATUS_ERR);
+                }
+            }
+        }
+
         for ev in self.tray_service.poll_events() {
             match ev {
                 TrayUiEvent::StateChanged(snap) => {
@@ -3540,21 +3784,21 @@ impl VoiceChangeApp {
             self.save_templates_logged();
             self.editing_voice_id = None;
             let active_tpl = self.configs.active_template();
-            self.snapshot = self
-                .engine
-                .apply_template(active_tpl, self.configs.voice_map());
-            self.sync_tray(false, None);
-            self.notify("Голос удалён.", STATUS_WARN);
+            self.enqueue_apply_template(
+                active_tpl,
+                "Обновляется активный набор...",
+                Some(("Голос удалён.".to_string(), STATUS_WARN)),
+            );
             return;
         }
         if do_save {
             self.save_voices_logged();
             let active_tpl = self.configs.active_template();
-            self.snapshot = self
-                .engine
-                .apply_template(active_tpl, self.configs.voice_map());
-            self.sync_tray(false, None);
-            self.notify("Настройки голоса сохранены!", STATUS_OK);
+            self.enqueue_apply_template(
+                active_tpl,
+                "Применяются настройки голоса...",
+                Some(("Настройки голоса сохранены!".to_string(), STATUS_OK)),
+            );
         }
         if open_studio_for_this {
             self.open_voice_studio(Some(sel_id));
@@ -5058,8 +5302,9 @@ impl VoiceChangeApp {
                             .strong()
                             .color(TEXT_PRIMARY),
                     );
-                    if job_snap.restart_hint && !job_snap.running {
-                        if ui
+                    if job_snap.restart_hint
+                        && !job_snap.running
+                        && ui
                             .add(
                                 egui::Button::new(
                                     egui::RichText::new("Перезапустить сейчас")
@@ -5069,9 +5314,8 @@ impl VoiceChangeApp {
                                 .fill(STATUS_WARN),
                             )
                             .clicked()
-                        {
-                            want_restart_app = true;
-                        }
+                    {
+                        want_restart_app = true;
                     }
                 });
                 ui.label(
@@ -5555,11 +5799,11 @@ impl VoiceChangeApp {
             self.save_voices_logged();
             self.save_templates_logged();
             let active_tpl = self.configs.active_template();
-            self.snapshot = self
-                .engine
-                .apply_template(active_tpl, self.configs.voice_map());
-            self.sync_tray(false, None);
-            self.notify("Голос удалён.", STATUS_WARN);
+            self.enqueue_apply_template(
+                active_tpl,
+                "Обновляется активный набор...",
+                Some(("Голос удалён.".to_string(), STATUS_WARN)),
+            );
         }
         if want_install_converter {
             let (zip_url, zip_sha) = match cat_snap
@@ -6092,16 +6336,16 @@ impl VoiceChangeApp {
                         .min_col_width(110.0)
                         .spacing([12.0, 8.0])
                         .show(ui, |ui| {
-                            for i in 0..5 {
+                            for (i, slot_hk) in
+                                self.configs.app.hotkeys.direct_slots.iter_mut().enumerate()
+                            {
                                 let label = if i == 0 {
                                     "Обычный голос:".to_string()
                                 } else {
                                     format!("Голос №{} в наборе:", i)
                                 };
                                 ui.label(label);
-                                let mut val = self.configs.app.hotkeys.direct_slots[i]
-                                    .clone()
-                                    .unwrap_or_default();
+                                let mut val = slot_hk.clone().unwrap_or_default();
                                 if ui
                                     .add_sized(
                                         [180.0, 28.0],
@@ -6111,7 +6355,7 @@ impl VoiceChangeApp {
                                     .changed()
                                 {
                                     let t = val.trim();
-                                    self.configs.app.hotkeys.direct_slots[i] = if t.is_empty()
+                                    *slot_hk = if t.is_empty()
                                         || t.eq_ignore_ascii_case("none")
                                         || t == "-"
                                     {
@@ -6772,6 +7016,34 @@ impl eframe::App for VoiceChangeApp {
                     .inner_margin(egui::Margin::same(22.0)),
             )
             .show(ctx, |ui| {
+                if self.model_loader.is_busy() {
+                    let lbl = self.model_loader.current_label();
+                    let text = if lbl.is_empty() {
+                        "Загрузка моделей голоса...".to_string()
+                    } else {
+                        lbl
+                    };
+                    egui::Frame::none()
+                        .fill(Color32::from_rgba_unmultiplied(
+                            ACCENT.r(),
+                            ACCENT.g(),
+                            ACCENT.b(),
+                            22,
+                        ))
+                        .stroke(Stroke::new(1.0_f32, ACCENT))
+                        .rounding(Rounding::same(10.0))
+                        .inner_margin(egui::Margin::symmetric(14.0, 9.0))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.add_space(6.0);
+                                ui.label(egui::RichText::new(text).size(14.0).color(TEXT_PRIMARY));
+                            });
+                        });
+                    ui.add_space(10.0);
+                }
+
                 if let Some((ref msg, col, at)) = self.status_banner.clone() {
                     if at.elapsed() < Duration::from_millis(4500) {
                         egui::Frame::none()
@@ -6817,6 +7089,7 @@ impl eframe::App for VoiceChangeApp {
         if let Some(h) = self.flight_worker.take() {
             let _ = h.join();
         }
+        self.model_loader.shutdown();
         self.prepare_clean_audio_shutdown();
         self.tray_service.shutdown();
     }

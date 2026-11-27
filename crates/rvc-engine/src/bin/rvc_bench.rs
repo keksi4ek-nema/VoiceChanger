@@ -186,7 +186,7 @@ fn run() -> Result<(), String> {
         let right_pad_ms = rvc_cfg.right_pad_ms.clamp(0, 120);
         let fade_ms = rvc_cfg.sola_fade_ms.clamp(10, 40);
         let search_ms = rvc_cfg.sola_search_ms.clamp(5, 20);
-        let window_ms = ((extra_ms + block_ms + fade_ms + search_ms + right_pad_ms + 19) / 20) * 20;
+        let window_ms = (extra_ms + block_ms + fade_ms + search_ms + right_pad_ms).div_ceil(20) * 20;
 
         let audio_16k = resample_mono(&samples, sr, 16_000);
         let out_sr = voice.model_sample_rate;
@@ -223,7 +223,7 @@ fn run() -> Result<(), String> {
         + rvc_cfg.sola_fade_ms
         + rvc_cfg.sola_search_ms
         + rvc_cfg.right_pad_ms;
-    let window_ms = ((raw_window_ms + 19) / 20) * 20;
+    let window_ms = raw_window_ms.div_ceil(20) * 20;
     let n_16k = (window_ms as usize) * 16;
 
     let test_audio: Vec<f32> = (0..n_16k)

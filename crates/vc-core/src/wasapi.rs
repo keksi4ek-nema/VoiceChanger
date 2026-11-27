@@ -127,24 +127,13 @@ mod win_impl {
     }
 
     #[repr(C)]
+    #[derive(Default)]
     struct PropVariant {
         vt: u16,
         reserved1: u16,
         reserved2: u16,
         reserved3: u16,
         data: [usize; 2],
-    }
-
-    impl Default for PropVariant {
-        fn default() -> Self {
-            Self {
-                vt: 0,
-                reserved1: 0,
-                reserved2: 0,
-                reserved3: 0,
-                data: [0, 0],
-            }
-        }
     }
 
     #[repr(C, packed)]
@@ -746,16 +735,16 @@ mod win_impl {
                     let n = num_frames as usize;
                     if n > 0 {
                         if (flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0 || data_ptr.is_null() {
-                            dst.extend(std::iter::repeat(0.0f32).take(n));
+                            dst.extend(std::iter::repeat_n(0.0f32, n));
                         } else if self.is_float {
                             let bytes = std::slice::from_raw_parts(data_ptr, n * 4);
-                            for b in bytes.chunks_exact(4) {
-                                dst.push(f32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+                            for &b in bytes.as_chunks::<4>().0 {
+                                dst.push(f32::from_le_bytes(b));
                             }
                         } else {
                             let bytes = std::slice::from_raw_parts(data_ptr, n * 2);
-                            for b in bytes.chunks_exact(2) {
-                                dst.push(i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0);
+                            for &b in bytes.as_chunks::<2>().0 {
+                                dst.push(i16::from_le_bytes(b) as f32 / 32768.0);
                             }
                         }
                         total += n;
@@ -858,6 +847,7 @@ mod win_impl {
         /// Записывает сэмплы с плавной линейной PLL-подстройкой тактовых частот:
         /// - при `pad > 36 мс` (1728 фреймов): плавно сжимает пакет на 4–8 сэмплов (без щелчка!);
         /// - при `pad < 14 мс` (672 фрейма): плавно растягивает пакет на 4–12 сэмплов (защита от опустошения CABLE Input!).
+        ///
         /// Возвращает `Ok(drift_adjusted)` (> 0, если сработала подстройка дрейфа).
         pub fn write_samples(&mut self, samples: &[f32]) -> Result<usize, i32> {
             if samples.is_empty() {
