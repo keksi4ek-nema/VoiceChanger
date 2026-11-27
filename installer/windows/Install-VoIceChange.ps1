@@ -1080,9 +1080,8 @@ function Install-ConverterInInstaller([string]$DstDir) {
 
     $convSrc = Join-Path $SourceDir "tools\rvc-converter"
     if (Test-Path (Join-Path $convSrc "convert.py")) {
-        foreach ($f in @("convert.py", "requirements.txt", "README.md")) {
-            $fp = Join-Path $convSrc $f
-            if (Test-Path $fp) { Copy-Item -Path $fp -Destination (Join-Path $convDst $f) -Force }
+        Get-ChildItem -Path $convSrc -File | Where-Object { $_.Extension -in @(".py", ".txt", ".md") } | ForEach-Object {
+            Copy-Item -Path $_.FullName -Destination (Join-Path $convDst $_.Name) -Force
         }
     }
     if ($script:CancelRequested) { return }
@@ -1139,7 +1138,7 @@ function Install-ConverterInInstaller([string]$DstDir) {
 
     Add-InstallLog "  Установка пакетов конвертера (2–4 минуты)..." 76
     $req = Join-Path $convDst "requirements.txt"
-    $pipArgs = if (Test-Path $req) { @("-m", "pip", "install", "-r", "`"$req`"") } else { @("-m", "pip", "install", "torch", "onnx", "onnxruntime", "onnxconverter-common", "numpy", "faiss-cpu", "pyyaml") }
+    $pipArgs = if (Test-Path $req) { @("-m", "pip", "install", "-r", "`"$req`"") } else { @("-m", "pip", "install", "torch>=2.2.2,<2.7.0", "numpy>=1.26.4,<2.2.0", "onnx>=1.16.0,<1.18.0", "onnxruntime>=1.19.2,<1.21.0", "onnxconverter-common>=1.14.0,<1.15.0", "faiss-cpu>=1.8.0,<1.10.0", "transformers>=4.40.0,<4.50.0", "huggingface-hub>=0.23.0,<0.30.0", "PyYAML>=6.0.1,<6.1") }
     $rc2 = Run-ProcessCancellable $venvPy $pipArgs $convDst
     if (-not $script:CancelRequested -and $rc2 -eq 0) {
         Add-InstallLog "  Дополнение «Конвертер готовых моделей голосов» установлено!" 84
@@ -1164,7 +1163,7 @@ function Run-ActualInstall() {
         Get-Process -Name "vc-ui" -ErrorAction SilentlyContinue | ForEach-Object {
             try { $_.Kill(); $_.WaitForExit(2000) | Out-Null } catch {}
         }
-        foreach ($sub in @("", "config", "models\base", "models\voices", "assets\icons")) {
+        foreach ($sub in @("", "catalog", "config", "models\base", "models\voices", "assets\icons")) {
             $p = if ($sub) { Join-Path $dst $sub } else { $dst }
             New-Item -ItemType Directory -Force -Path $p | Out-Null
         }
@@ -1185,6 +1184,7 @@ function Run-ActualInstall() {
             foreach ($c in @(
                 (Join-Path $SourceDir $dll),
                 (Join-Path $SourceDir "target\release\$dll"),
+                (Join-Path $SourceDir "libs\ort\$dll"),
                 (Join-Path $SourceDir "libs\onnxruntime\$dll")
             )) {
                 if (Test-Path $c) { Copy-Item -Path $c -Destination (Join-Path $dst $dll) -Force; break }
@@ -1213,6 +1213,14 @@ function Run-ActualInstall() {
             if ($parent2) { $cands += (Join-Path $parent2 $doc) }
             foreach ($c in $cands) {
                 if (Test-Path $c) { Copy-Item -Path $c -Destination (Join-Path $dst $doc) -Force; break }
+            }
+        }
+        $catCands = @((Join-Path $SourceDir "catalog\voices_catalog.json"))
+        if ($parent2) { $catCands += (Join-Path $parent2 "catalog\voices_catalog.json") }
+        foreach ($cc in $catCands) {
+            if (Test-Path $cc) {
+                Copy-Item -Path $cc -Destination (Join-Path $dst "catalog\voices_catalog.json") -Force
+                break
             }
         }
         if ($script:CancelRequested) { $script:IsInstalling = $false; Invoke-InstallRollback; return }

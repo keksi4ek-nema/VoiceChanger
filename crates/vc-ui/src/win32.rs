@@ -41,6 +41,12 @@ mod imp {
     #[link(name = "kernel32")]
     extern "system" {
         fn GetCurrentProcessId() -> u32;
+        fn GetLastError() -> u32;
+        fn CreateMutexW(
+            lp_mutex_attributes: *mut c_void,
+            b_initial_owner: i32,
+            lp_name: *const u16,
+        ) -> isize;
         fn OpenProcess(dw_desired_access: u32, b_inherit_handle: i32, dw_process_id: u32) -> isize;
         fn WaitForSingleObject(h_handle: isize, dw_milliseconds: u32) -> u32;
         fn CloseHandle(h_object: isize) -> i32;
@@ -214,6 +220,24 @@ mod imp {
         }
     }
 
+    /// Занимает именованный мьютекс текущей сессии Windows. Возвращает `false`, если программа уже запущена.
+    /// Дескриптор намеренно не закрывается: мьютекс освобождается вместе с завершением процесса.
+    pub fn acquire_single_instance() -> bool {
+        const ERROR_ALREADY_EXISTS: u32 = 183;
+        let name: Vec<u16> = "Local\\VoIceChangeManager_SingleInstance"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        unsafe {
+            let handle = CreateMutexW(std::ptr::null_mut(), 0, name.as_ptr());
+            if handle == 0 {
+                // Не удалось создать мьютекс — не мешаем запуску.
+                return true;
+            }
+            GetLastError() != ERROR_ALREADY_EXISTS
+        }
+    }
+
     pub fn wait_for_pid_exit(pid: u32, timeout_ms: u32) {
         unsafe {
             let handle = OpenProcess(SYNCHRONIZE, 0, pid);
@@ -227,7 +251,7 @@ mod imp {
 
 #[cfg(windows)]
 pub use imp::{
-    find_main_app_hwnd, focus_window_main_thread, hide_window, is_window_visible,
+    acquire_single_instance, find_main_app_hwnd, focus_window_main_thread, hide_window, is_window_visible,
     pump_thread_messages, request_window_close, show_error_dialog, show_window_async, wait_for_pid_exit,
 };
 
@@ -249,3 +273,5 @@ pub fn request_window_close(_hwnd: isize) {}
 pub fn show_error_dialog(_title: &str, _message: &str) {}
 #[cfg(not(windows))]
 pub fn wait_for_pid_exit(_pid: u32, _timeout_ms: u32) {}
+#[cfg(not(windows))]
+pub fn acquire_single_instance() -> bool { true }

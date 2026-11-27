@@ -55,9 +55,13 @@ impl NoiseGate {
         let close_thresh = db_to_linear(self.cfg.threshold_db - 8.0);
         let close_sq = close_thresh * close_thresh;
 
-        let attack_step = 1.0 / ((self.cfg.attack_ms.clamp(0.5, 4.0) * 0.001) * sr);
-        let release_step = 1.0 / ((self.cfg.release_ms.max(160.0) * 0.001) * sr);
-        let hold_frames = ((self.cfg.hold_ms.max(220.0) * 0.001) * sr) as u32;
+        // Значения из настроек применяются как есть; ограничения нужны только от деления на ноль и нечисловых значений.
+        let attack_ms = if self.cfg.attack_ms.is_finite() { self.cfg.attack_ms.clamp(0.1, 200.0) } else { 4.0 };
+        let release_ms = if self.cfg.release_ms.is_finite() { self.cfg.release_ms.clamp(1.0, 5_000.0) } else { 160.0 };
+        let hold_ms = if self.cfg.hold_ms.is_finite() { self.cfg.hold_ms.clamp(0.0, 5_000.0) } else { 220.0 };
+        let attack_step = 1.0 / ((attack_ms * 0.001) * sr);
+        let release_step = 1.0 / ((release_ms * 0.001) * sr);
+        let hold_frames = ((hold_ms * 0.001) * sr) as u32;
         // Быстрый RMS-интегратор: 2 мс на открытие, 45 мс на плавный спад (без провалов на согласных)
         let env_attack = 1.0 - (-1.0 / (0.002 * sr)).exp();
         let env_release = 1.0 - (-1.0 / (0.045 * sr)).exp();

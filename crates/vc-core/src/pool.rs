@@ -24,6 +24,29 @@ pub struct LoadedSlot {
     pub processor: Box<dyn VoiceProcessor>,
 }
 
+/// Собирает один слот: загружает нейросеть / создаёт DSP-процессор. Операция может быть долгой —
+/// вызывайте её НЕ из аудиопотока.
+pub fn build_slot(profile: VoiceProfile, factory: &dyn ProcessorFactory) -> LoadedSlot {
+    let processor = factory.build(&profile);
+    LoadedSlot { profile, processor }
+}
+
+/// Собирает все слоты шаблона (слоты 2..5) заранее, в вызывающем потоке.
+pub fn build_template_slots(
+    template: &PoolTemplate,
+    voices: &HashMap<String, VoiceProfile>,
+    factory: &dyn ProcessorFactory,
+) -> [Option<LoadedSlot>; 4] {
+    let mut out: [Option<LoadedSlot>; 4] = [None, None, None, None];
+    for (i, slot_voice_id) in template.slots.iter().enumerate().take(4) {
+        out[i] = slot_voice_id
+            .as_ref()
+            .and_then(|id| voices.get(id))
+            .map(|profile| build_slot(profile.clone(), factory));
+    }
+    out
+}
+
 /// Среда выполнения активного пула голосов.
 /// Инвариант: индекс 0 (Слот 1) — всегда неизменяемый оригинал.
 pub struct ActivePoolRuntime {
@@ -51,57 +74,82 @@ impl ActivePoolRuntime {
         runtime
     }
 
-    /// Мгновенная замена всего активного пула выбранным шаблоном.
+    /// Замена всего активного пула выбранным шаблоном.
+    /// Сборка процессоров (загрузка нейросетей) выполняется здесь, в вызывающем потоке.
+    /// Для аудиопотока используйте `build_template_slots` + `apply_template_prebuilt`.
     pub fn apply_template(
         &mut self,
         template: &PoolTemplate,
         voices: &HashMap<String, VoiceProfile>,
         factory: &dyn ProcessorFactory,
     ) {
+        let slots = build_template_slots(template, voices, factory);
+        let _old = self.apply_template_prebuilt(template, slots);
+    }
+
+    /// Мгновенно подставляет уже собранные слоты шаблона (без загрузки моделей).
+    /// Возвращает вытесненные слоты: их `Drop` может быть долгим (остановка рабочих потоков нейросети),
+    /// поэтому вызывающий код должен уничтожать их вне аудиопотока.
+    pub fn apply_template_prebuilt(
+        &mut self,
+        template: &PoolTemplate,
+        slots: [Option<LoadedSlot>; 4],
+    ) -> Vec<LoadedSlot> {
         self.template_id = template.id.clone();
         self.template_name = template.name.clone();
 
-        for (i, slot_voice_id) in template.slots.iter().enumerate() {
-            self.mod_slots[i] = slot_voice_id
-                .as_ref()
-                .and_then(|id| voices.get(id))
-                .map(|profile| LoadedSlot {
-                    profile: profile.clone(),
-                    processor: factory.build(profile),
-                });
+        let mut displaced = Vec::new();
+        for (i, new_slot) in slots.into_iter().enumerate() {
+            if let Some(old) = std::mem::replace(&mut self.mod_slots[i], new_slot) {
+                displaced.push(old);
+            }
         }
 
         if self.active_index > 0 && self.mod_slots[self.active_index - 1].is_none() {
             self.active_index = 0;
         }
+        displaced
     }
 
-    /// Заменяет один слот активного пула (разрешены только слоты 2..=5).
-    pub fn set_slot(
-        &mut self,
-        slot_number: usize,
-        profile: Option<VoiceProfile>,
-        factory: &dyn ProcessorFactory,
-    ) -> Result<(), String> {
+    /// Проверяет номер слота для замены (разрешены только слоты 2..=5).
+    pub fn validate_slot_number(slot_number: usize) -> Result<(), String> {
         if slot_number == 1 {
             return Err("Слот 1 (Оригинал) изменять нельзя.".to_string());
         }
         if !(2..=ACTIVE_POOL_SIZE).contains(&slot_number) {
             return Err(format!("Недопустимый номер слота: {}.", slot_number));
         }
+        Ok(())
+    }
+
+    /// Заменяет один слот активного пула (разрешены только слоты 2..=5).
+    /// Сборка процессора выполняется здесь, в вызывающем потоке.
+    pub fn set_slot(
+        &mut self,
+        slot_number: usize,
+        profile: Option<VoiceProfile>,
+        factory: &dyn ProcessorFactory,
+    ) -> Result<(), String> {
+        Self::validate_slot_number(slot_number)?;
+        let slot = profile.map(|p| build_slot(p, factory));
+        let _old = self.set_slot_prebuilt(slot_number, slot)?;
+        Ok(())
+    }
+
+    /// Подставляет уже собранный слот. Возвращает вытесненный слот (его нужно уничтожить вне аудиопотока).
+    pub fn set_slot_prebuilt(
+        &mut self,
+        slot_number: usize,
+        slot: Option<LoadedSlot>,
+    ) -> Result<Vec<LoadedSlot>, String> {
+        Self::validate_slot_number(slot_number)?;
         let idx = slot_number - 2;
-        self.mod_slots[idx] = profile.map(|p| {
-            let processor = factory.build(&p);
-            LoadedSlot {
-                profile: p,
-                processor,
-            }
-        });
+        let old = std::mem::replace(&mut self.mod_slots[idx], slot);
 
         if self.active_index == slot_number - 1 && self.mod_slots[idx].is_none() {
             self.active_index = 0;
         }
-        Ok(())
+        Ok(old.into_iter().collect())
     }
 
     /// Мгновенно меняет местами два слота (0..4) в памяти без пересоздания нейросетей!

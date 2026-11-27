@@ -2,6 +2,7 @@ pub mod config;
 pub mod diag;
 pub mod dsp;
 pub mod engine;
+pub mod hash;
 pub mod pool;
 pub mod processor;
 pub mod wasapi;
@@ -17,6 +18,7 @@ pub use diag::{
     record_flight_sample, FlightSample, LogEntry, LogLevel, MAX_FLIGHT_SECONDS,
 };
 pub use engine::{AudioMeters, AudioMetersSnapshot, EngineSnapshot, VoiceEngine};
+pub use hash::{normalize_sha256, sha256_file, sha256_hex};
 pub use pool::{ActivePoolRuntime, SlotInfo, ACTIVE_POOL_SIZE};
 pub use processor::{DefaultProcessorFactory, ProcessorFactory, VoiceProcessor};
 pub use wasapi::{

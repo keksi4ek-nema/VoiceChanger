@@ -1,7 +1,0 @@
-[package]
-name = "apo-ipc"
-version.workspace = true
-edition.workspace = true
-
-[dependencies]
-windows = { workspace = true }

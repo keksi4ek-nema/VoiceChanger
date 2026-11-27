@@ -19,8 +19,8 @@ impl Default for NoiseGateConfig {
             enabled: true,
             threshold_db: -40.0,
             attack_ms: 4.0,
-            hold_ms: 140.0,
-            release_ms: 120.0,
+            hold_ms: 220.0,
+            release_ms: 160.0,
         }
     }
 }
@@ -139,9 +139,6 @@ pub struct AppConfig {
     pub onboarding_completed: bool,
     #[serde(default)]
     pub expert_mode: bool,
-    /// Режим аудиодвижка: "virtual_cable" (прямой WASAPI -> VB-Cable, по умолчанию) или "apo" (наследие).
-    #[serde(default = "default_audio_backend")]
-    pub audio_backend: String,
     /// Сохранённый Endpoint ID физического микрофона (чтобы всегда отличать его от CABLE Output).
     #[serde(default)]
     pub selected_mic_id: Option<String>,
@@ -154,10 +151,6 @@ pub struct AppConfig {
     /// Если true — красный крестик (×) сворачивает окно в фон; если false (по умолчанию) — полностью закрывает программу и возвращает обычный микрофон.
     #[serde(default)]
     pub minimize_to_tray_on_close: bool,
-}
-
-fn default_audio_backend() -> String {
-    "virtual_cable".to_string()
 }
 
 pub fn default_catalog_url() -> String {
@@ -176,7 +169,6 @@ impl Default for AppConfig {
             hud_overlay: true,
             onboarding_completed: false,
             expert_mode: false,
-            audio_backend: default_audio_backend(),
             selected_mic_id: None,
             auto_switch_default_mic: true,
             catalog_url: default_catalog_url(),
@@ -376,14 +368,48 @@ where
 
     let text = fs::read_to_string(path)
         .map_err(|e| format!("Не удалось прочитать {}: {}", path.display(), e))?;
-    serde_yaml::from_str(&text)
-        .map_err(|e| format!("Ошибка синтаксиса YAML в {}: {}", path.display(), e))
+    match serde_yaml::from_str::<T>(&text) {
+        Ok(v) => Ok(v),
+        Err(e) => {
+            // Повреждённый YAML не должен навсегда блокировать запуск программы:
+            // сохраняем копию рядом (`*.yaml.broken`) и пересоздаём настройки по умолчанию.
+            let backup = path.with_extension("yaml.broken");
+            let _ = fs::remove_file(&backup);
+            if fs::rename(path, &backup).is_ok() {
+                crate::diag::log_warn(
+                    "config",
+                    format!(
+                        "Файл {} повреждён ({}). Копия сохранена как {}, созданы настройки по умолчанию.",
+                        path.display(),
+                        e,
+                        backup.display()
+                    ),
+                );
+                let val = default_fn();
+                write_yaml(path, &val)?;
+                Ok(val)
+            } else {
+                Err(format!("Ошибка синтаксиса YAML в {}: {}", path.display(), e))
+            }
+        }
+    }
 }
 
 fn write_yaml<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
     let text = serde_yaml::to_string(value)
         .map_err(|e| format!("Ошибка сериализации {}: {}", path.display(), e))?;
-    fs::write(path, text).map_err(|e| format!("Не удалось записать {}: {}", path.display(), e))
+    // Атомарная запись: сначала во временный файл, затем переименование — обрыв записи
+    // (сбой питания, закрытие процесса) не оставит наполовину записанный YAML.
+    let tmp = path.with_extension("yaml.tmp");
+    fs::write(&tmp, &text)
+        .map_err(|e| format!("Не удалось записать {}: {}", tmp.display(), e))?;
+    if fs::rename(&tmp, path).is_err() {
+        // Например, антивирус держит старый файл открытым — пробуем обычную перезапись.
+        let _ = fs::remove_file(&tmp);
+        fs::write(path, &text)
+            .map_err(|e| format!("Не удалось записать {}: {}", path.display(), e))?;
+    }
+    Ok(())
 }
 
 fn default_voices_file() -> VoicesFile {

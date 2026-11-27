@@ -19,30 +19,35 @@ pub struct ConverterJobState {
     pub output_voice_id: Option<String>,
 }
 
-pub fn spawn_rvc_converter(
-    root_dir: PathBuf,
-    pth_path: PathBuf,
-    index_path: Option<PathBuf>,
-    voice_id: String,
-    voice_name: String,
-    pitch_semitones: i32,
-    use_fp16: bool,
-    state: Arc<Mutex<ConverterJobState>>,
-) {
+/// Параметры запуска конвертера `.pth` -> `.onnx`.
+#[derive(Debug, Clone)]
+pub struct ConverterRequest {
+    pub root_dir: PathBuf,
+    pub pth_path: PathBuf,
+    pub index_path: Option<PathBuf>,
+    pub voice_id: String,
+    pub voice_name: String,
+    pub pitch_semitones: i32,
+    pub use_fp16: bool,
+    pub allow_unsafe_pickle: bool,
+}
+
+pub fn spawn_rvc_converter(req: ConverterRequest, state: Arc<Mutex<ConverterJobState>>) {
     {
         let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
         st.running = true;
         st.finished_ok = None;
         st.logs.clear();
-        st.output_voice_id = Some(voice_id.clone());
-        st.logs.push(format!("Запуск конвертации «{}»...", voice_name));
+        st.output_voice_id = Some(req.voice_id.clone());
+        st.logs.push(format!("Запуск конвертации «{}»...", req.voice_name));
     }
     vc_core::log_info(
         "converter",
         format!(
-            "Начата конвертация голоса '{}' (pth={})",
-            voice_name,
-            pth_path.display()
+            "Начата конвертация голоса '{}' (pth={}, unsafe_pickle={})",
+            req.voice_name,
+            req.pth_path.display(),
+            req.allow_unsafe_pickle
         ),
     );
 
@@ -50,8 +55,8 @@ pub fn spawn_rvc_converter(
     let res = thread::Builder::new()
         .name("vc-rvc-converter".to_string())
         .spawn(move || {
-            let py = root_dir.join("tools/rvc-converter/venv/Scripts/python.exe");
-            let script = root_dir.join("tools/rvc-converter/convert.py");
+            let py = req.root_dir.join("tools/rvc-converter/venv/Scripts/python.exe");
+            let script = req.root_dir.join("tools/rvc-converter/convert.py");
             if !py.exists() || !script.exists() {
                 let err = format!(
                     "Не найден Python venv ({}) или convert.py",
@@ -66,21 +71,26 @@ pub fn spawn_rvc_converter(
             }
 
             let mut cmd = Command::new(&py);
-            cmd.current_dir(&root_dir)
+            cmd.current_dir(&req.root_dir)
                 .arg(&script)
                 .arg("--pth")
-                .arg(&pth_path)
+                .arg(&req.pth_path)
                 .arg("--id")
-                .arg(&voice_id)
+                .arg(&req.voice_id)
                 .arg("--name")
-                .arg(&voice_name)
+                .arg(&req.voice_name)
                 .arg("--pitch")
-                .arg(pitch_semitones.to_string());
-            if let Some(ref idx) = index_path {
+                .arg(req.pitch_semitones.to_string());
+            if let Some(ref idx) = req.index_path {
                 cmd.arg("--index").arg(idx);
             }
-            if use_fp16 {
+            if req.use_fp16 {
                 cmd.arg("--fp16");
+            }
+            if req.allow_unsafe_pickle {
+                cmd.env("VC_ALLOW_UNSAFE_PICKLE", "1");
+            } else {
+                cmd.env_remove("VC_ALLOW_UNSAFE_PICKLE");
             }
             cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
             #[cfg(windows)]
@@ -93,14 +103,14 @@ pub fn spawn_rvc_converter(
                     let mut last_err_line = String::new();
                     if let Some(stdout) = child.stdout.take() {
                         let reader = BufReader::new(stdout);
-                        for line in reader.lines().flatten() {
+                        for line in reader.lines().map_while(Result::ok) {
                             let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
                             st.logs.push(line);
                         }
                     }
                     if let Some(stderr) = child.stderr.take() {
                         let reader = BufReader::new(stderr);
-                        for line in reader.lines().flatten() {
+                        for line in reader.lines().map_while(Result::ok) {
                             if !line.trim().is_empty() {
                                 last_err_line = line.clone();
                             }
@@ -112,12 +122,12 @@ pub fn spawn_rvc_converter(
                     if ok {
                         vc_core::log_info(
                             "converter",
-                            format!("Голос '{}' успешно сконвертирован и добавлен.", voice_name),
+                            format!("Голос '{}' успешно сконвертирован и добавлен.", req.voice_name),
                         );
                     } else {
                         vc_core::log_error(
                             "converter",
-                            format!("Конвертация голоса '{}' завершилась с ошибкой", voice_name),
+                            format!("Конвертация голоса '{}' завершилась с ошибкой", req.voice_name),
                             if last_err_line.is_empty() {
                                 None
                             } else {
