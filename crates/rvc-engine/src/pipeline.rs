@@ -218,7 +218,7 @@ pub fn compute_window_params(cfg: &RvcGlobalConfig) -> (u32, u32, u32, u32, u32,
     let sola_fade_ms = cfg.sola_fade_ms.max(20).clamp(16, 40);
     let sola_search_ms = cfg.sola_search_ms.max(16).clamp(12, 24);
     let raw_window_ms = extra_ms + block_ms + sola_fade_ms + sola_search_ms + right_pad_ms;
-    let window_ms = ((raw_window_ms + 19) / 20) * 20;
+    let window_ms = raw_window_ms.div_ceil(20) * 20;
     (
         block_ms,
         extra_ms,
@@ -938,20 +938,19 @@ impl SharedRvcRuntime {
         let apply_protect = voice.index.is_some() && cur_index_rate > 1e-4 && protect < 0.5;
 
         let mut phone = vec![0.0f32; target_frames * dim];
-        for t in 0..target_frames {
+        for (t, dst_frame) in phone.chunks_exact_mut(dim).enumerate() {
             let src_idx = (t / 2).min(frames_50 - 1);
             let src_off = src_idx * dim;
-            let dst_off = t * dim;
+            let blended = &feats_50_blended[src_off..src_off + dim];
 
-            if apply_protect && voice.has_f0 && pitchf[t] < 1.0 {
+            if apply_protect && voice.has_f0 && pitchf.get(t).copied().unwrap_or(0.0) < 1.0 {
                 let inv_p = 1.0 - protect;
-                for d in 0..dim {
-                    phone[dst_off + d] =
-                        feats_50_blended[src_off + d] * protect + feats_50_orig[src_off + d] * inv_p;
+                let orig = &feats_50_orig[src_off..src_off + dim];
+                for ((dst, &b), &o) in dst_frame.iter_mut().zip(blended).zip(orig) {
+                    *dst = b * protect + o * inv_p;
                 }
             } else {
-                phone[dst_off..dst_off + dim]
-                    .copy_from_slice(&feats_50_blended[src_off..src_off + dim]);
+                dst_frame.copy_from_slice(blended);
             }
         }
 
@@ -1108,11 +1107,11 @@ pub fn apply_rms_envelope(input_16k: &[f32], gen_audio: &mut [f32], rms_mix_rate
     let power = 1.0 - mix;
     let hop_in = 320usize;
     let win_in = 1024usize;
-    let n_hops = ((n_in + hop_in - 1) / hop_in).max(1);
+    let n_hops = n_in.div_ceil(hop_in).max(1);
     let win_out = ((win_in as u64 * n_out as u64) / (n_in.max(1) as u64)).max(1) as usize;
 
     let mut scales = vec![0.0f32; n_hops];
-    for h in 0..n_hops {
+    for (h, scale_slot) in scales.iter_mut().enumerate() {
         let c_in = (h * hop_in + hop_in / 2).min(n_in.saturating_sub(1));
         let i0 = c_in.saturating_sub(win_in / 2);
         let i1 = (i0 + win_in).min(n_in).max(i0 + 1);
@@ -1130,7 +1129,7 @@ pub fn apply_rms_envelope(input_16k: &[f32], gen_audio: &mut [f32], rms_mix_rate
             + 1e-10)
             .sqrt();
 
-        scales[h] = if rms_in < 0.0010 {
+        *scale_slot = if rms_in < 0.0010 {
             0.0
         } else if rms_in < 0.0040 {
             let g = (rms_in - 0.0010) / (0.0040 - 0.0010);
@@ -1449,7 +1448,7 @@ impl RvcVoiceProcessor {
                                         st.chunks_processed = st.chunks_processed.saturating_add(1);
                                         st.gen_backend = voice_s2.backend.to_string();
                                     }
-                                    if log_counter == 1 || log_counter % 25 == 0 {
+                                    if log_counter == 1 || log_counter.is_multiple_of(25) {
                                         println!(
                                             "[rvc] {} | S1={:.1}мс || S2={:.1}мс (E2E={:.1}мс) | FIFO={:.0}/{:.0}мс | RTF={:.2} | ur={}",
                                             voice_s2.name,
@@ -1539,7 +1538,7 @@ impl RvcVoiceProcessor {
         let preroll_ms = self.target_fifo_ms() + extra_cold_ms;
         let preroll = (((sr as f32) * preroll_ms) / 1000.0).round() as usize;
         self.output_fifo
-            .extend(std::iter::repeat(0.0f32).take(preroll));
+            .extend(std::iter::repeat_n(0.0f32, preroll));
     }
 }
 
@@ -1603,7 +1602,7 @@ impl VoiceProcessor for RvcVoiceProcessor {
                         let missing = (target_fifo - self.output_fifo.len())
                             .min(((sr as usize) * 120) / 1000);
                         self.output_fifo
-                            .extend(std::iter::repeat(0.0f32).take(missing));
+                            .extend(std::iter::repeat_n(0.0f32, missing));
                     }
                 }
             } else {
@@ -1804,13 +1803,12 @@ impl RvcProcessorFactory {
                     &self.gen_cache,
                     &self.idx_cache,
                 )
-                .map_err(|e| {
+                .inspect_err(|e| {
                     vc_core::log_error(
                         "voice-studio",
                         format!("Не удалось открыть модель '{}'", profile.name),
                         Some(e.clone()),
                     );
-                    e
                 })?;
                 if !rt.has_encoder(asset.phone_dim) {
                     let msg = format!(

@@ -64,6 +64,16 @@ enum TrayCommand {
     Shutdown,
 }
 
+pub struct TrayRefreshState {
+    pub snap: EngineSnapshot,
+    pub templates: Vec<PoolTemplate>,
+    pub voices: HashMap<String, VoiceProfile>,
+    pub audio_cue_enabled: bool,
+    pub hud_enabled: bool,
+    pub show_hud: bool,
+    pub play_slot_cue: Option<usize>,
+}
+
 pub struct TrayServiceHandle {
     cmd_tx: Sender<TrayCommand>,
     ui_rx: Receiver<TrayUiEvent>,
@@ -436,24 +446,15 @@ impl TrayServiceHandle {
             .unwrap_or_default()
     }
 
-    pub fn refresh_state(
-        &self,
-        snap: EngineSnapshot,
-        templates: Vec<PoolTemplate>,
-        voices: HashMap<String, VoiceProfile>,
-        audio_cue_enabled: bool,
-        hud_enabled: bool,
-        show_hud: bool,
-        play_slot_cue: Option<usize>,
-    ) {
+    pub fn refresh_state(&self, state: TrayRefreshState) {
         let _ = self.cmd_tx.send(TrayCommand::Refresh {
-            snap,
-            templates,
-            voices,
-            audio_cue_enabled,
-            hud_enabled,
-            show_hud,
-            play_slot_cue,
+            snap: state.snap,
+            templates: state.templates,
+            voices: state.voices,
+            audio_cue_enabled: state.audio_cue_enabled,
+            hud_enabled: state.hud_enabled,
+            show_hud: state.show_hud,
+            play_slot_cue: state.play_slot_cue,
         });
     }
 
