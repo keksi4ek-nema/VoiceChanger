@@ -6,7 +6,9 @@
 import argparse
 import inspect
 import json
+import os
 import re
+import sys
 import time
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
@@ -45,10 +47,38 @@ def parse_sample_rate(raw_sr: Any) -> int:
 
 def load_checkpoint(pth_path: Path) -> Tuple[Dict[str, Any], Dict[str, torch.Tensor]]:
     load_kwargs: Dict[str, Any] = {"map_location": "cpu"}
-    if "weights_only" in inspect.signature(torch.load).parameters:
-        load_kwargs["weights_only"] = False
+    supports_weights_only = "weights_only" in inspect.signature(torch.load).parameters
 
-    cpt = torch.load(str(pth_path), **load_kwargs)
+    # .pth — это pickle: небезопасная загрузка чужого файла может выполнить произвольный код.
+    # По умолчанию разрешён ТОЛЬКО безопасный режим (weights_only=True).
+    # Полный pickle включается лишь по явному подтверждению пользователя (VC_ALLOW_UNSAFE_PICKLE=1).
+    allow_unsafe = os.environ.get("VC_ALLOW_UNSAFE_PICKLE", "").strip() == "1"
+    cpt = None
+    if supports_weights_only:
+        try:
+            cpt = torch.load(str(pth_path), weights_only=True, **load_kwargs)
+        except Exception as safe_err:
+            if not allow_unsafe:
+                raise RuntimeError(
+                    "Безопасная загрузка .pth (weights_only=True) отклонила файл: "
+                    "внутри есть нестандартные Python-объекты, которые могут выполнять произвольный код. "
+                    "Если вы полностью доверяете источнику этого файла, отметьте галочку "
+                    "«Разрешить загрузку старых чекпоинтов (pickle)» в окне добавления голоса "
+                    "(или задайте переменную окружения VC_ALLOW_UNSAFE_PICKLE=1)."
+                ) from safe_err
+            print(
+                "ВНИМАНИЕ: пользователь явно разрешил небезопасную загрузку (weights_only=False). "
+                "Конвертируйте только модели из доверенных источников!",
+                file=sys.stderr,
+            )
+            cpt = torch.load(str(pth_path), weights_only=False, **load_kwargs)
+    else:
+        if not allow_unsafe:
+            raise RuntimeError(
+                "Установленная версия PyTorch не поддерживает безопасный режим weights_only=True. "
+                "Обновите torch до >=2.2.2 или явно разрешите небезопасную загрузку (VC_ALLOW_UNSAFE_PICKLE=1)."
+            )
+        cpt = torch.load(str(pth_path), **load_kwargs)
     if not isinstance(cpt, dict):
         raise ValueError(f"Некорректный формат чекпоинта: {pth_path}")
 

@@ -5,11 +5,11 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use apo_ipc::{ApoMode, ShmDiagnostics, ShmServer};
-
 use crate::config::{NoiseGateConfig, PoolTemplate, VoiceProfile};
 use crate::dsp::{NoiseGate, SoftLimiter};
-use crate::pool::{ActivePoolRuntime, SlotInfo};
+use crate::pool::{
+    build_slot, build_template_slots, ActivePoolRuntime, LoadedSlot, SlotInfo,
+};
 use crate::processor::ProcessorFactory;
 #[cfg(windows)]
 use crate::wasapi::{WasapiCapture, WasapiRender};
@@ -58,9 +58,9 @@ pub struct AudioMeters {
     stream_active: AtomicBool,
     sample_rate: AtomicU32,
     channels: AtomicU32,
-    apo_callbacks: AtomicU64,
-    shm_overruns: AtomicU64,
-    shm_underruns: AtomicU64,
+    packets: AtomicU64,
+    drift_trims: AtomicU64,
+    glitches: AtomicU64,
     wasapi_connected: AtomicBool,
     render_pad_ms_bits: AtomicU32,
     last_error: Mutex<Option<String>>,
@@ -74,9 +74,12 @@ pub struct AudioMetersSnapshot {
     pub stream_active: bool,
     pub sample_rate: u32,
     pub channels: u32,
-    pub apo_callbacks: u64,
-    pub shm_overruns: u64,
-    pub shm_underruns: u64,
+    /// Число обработанных аудиопакетов.
+    pub packets: u64,
+    /// Сколько раз сработала подстройка дрейфа тактовых частот.
+    pub drift_trims: u64,
+    /// Сколько раз поток микрофона/кабеля прерывался и переоткрывался.
+    pub glitches: u64,
     pub wasapi_connected: bool,
     pub render_pad_ms: f32,
 }
@@ -90,9 +93,9 @@ impl AudioMeters {
             stream_active: AtomicBool::new(false),
             sample_rate: AtomicU32::new(48_000),
             channels: AtomicU32::new(1),
-            apo_callbacks: AtomicU64::new(0),
-            shm_overruns: AtomicU64::new(0),
-            shm_underruns: AtomicU64::new(0),
+            packets: AtomicU64::new(0),
+            drift_trims: AtomicU64::new(0),
+            glitches: AtomicU64::new(0),
             wasapi_connected: AtomicBool::new(false),
             render_pad_ms_bits: AtomicU32::new(0.0f32.to_bits()),
             last_error: Mutex::new(None),
@@ -107,9 +110,9 @@ impl AudioMeters {
             stream_active: self.stream_active.load(Ordering::Relaxed),
             sample_rate: self.sample_rate.load(Ordering::Relaxed),
             channels: self.channels.load(Ordering::Relaxed),
-            apo_callbacks: self.apo_callbacks.load(Ordering::Relaxed),
-            shm_overruns: self.shm_overruns.load(Ordering::Relaxed),
-            shm_underruns: self.shm_underruns.load(Ordering::Relaxed),
+            packets: self.packets.load(Ordering::Relaxed),
+            drift_trims: self.drift_trims.load(Ordering::Relaxed),
+            glitches: self.glitches.load(Ordering::Relaxed),
             wasapi_connected: self.wasapi_connected.load(Ordering::Relaxed),
             render_pad_ms: f32::from_bits(self.render_pad_ms_bits.load(Ordering::Relaxed)),
         }
@@ -139,13 +142,6 @@ impl AudioMeters {
         *g = None;
     }
 
-    fn update_shm(&self, diag: ShmDiagnostics) {
-        self.sample_rate.store(diag.sample_rate, Ordering::Relaxed);
-        self.channels.store(diag.channels, Ordering::Relaxed);
-        self.apo_callbacks.store(diag.apo_callbacks, Ordering::Relaxed);
-        self.shm_overruns.store(diag.overruns, Ordering::Relaxed);
-        self.shm_underruns.store(diag.underruns, Ordering::Relaxed);
-    }
 }
 
 impl Default for AudioMeters {
@@ -162,22 +158,22 @@ pub struct EngineSnapshot {
     pub template_name: String,
     pub slots: Vec<SlotInfo>,
     pub noise_gate_enabled: bool,
-    pub shm: ShmDiagnostics,
-    pub is_wasapi_mode: bool,
 }
 
 enum EngineCommand {
     VoiceModNext(Sender<usize>),
     VoiceModOff(Sender<usize>),
     SelectSlot(usize, Sender<Option<usize>>),
+    /// Слот уже собран вызывающим потоком — аудиопоток только подставляет его.
     SetSlot {
         slot_number: usize,
-        profile: Option<VoiceProfile>,
+        slot: Option<LoadedSlot>,
         reply: Sender<Result<EngineSnapshot, String>>,
     },
+    /// Слоты шаблона уже собраны вызывающим потоком.
     ApplyTemplate {
         template: PoolTemplate,
-        voices: HashMap<String, VoiceProfile>,
+        slots: Box<[Option<LoadedSlot>; 4]>,
         reply: Sender<EngineSnapshot>,
     },
     SwapSlots(usize, usize, Sender<EngineSnapshot>),
@@ -191,16 +187,26 @@ enum EngineCommand {
     Shutdown,
 }
 
-/// Основной аудиодвижок VoIceChange Manager.
-/// Поддерживает два режима:
-/// 1. **Direct WASAPI -> VB-Cable** (рекомендуемый, `start_wasapi`): прямой непрерывный поток
-///    `Физический микрофон -> Noise Gate -> RVC -> CABLE Input` без участия `audiodg.exe` и APO.
-/// 2. **Legacy Windows APO** (`start`): обмен через lock-free Shared Memory (`apo-ipc`).
+/// Основной аудиодвижок VoIceChange Manager: прямой непрерывный поток WASAPI
+/// `Физический микрофон -> Noise Gate -> RVC -> CABLE Input` (`start_wasapi`).
 pub struct VoiceEngine {
     cmd_tx: Sender<EngineCommand>,
     snapshot: Arc<Mutex<EngineSnapshot>>,
     meters: Arc<AudioMeters>,
+    /// Фабрика процессоров: сборка голосов (загрузка нейросетей) идёт в вызывающем потоке, а не в аудиопотоке.
+    factory: Arc<dyn ProcessorFactory>,
     worker: Option<JoinHandle<()>>,
+}
+
+/// Уничтожает вытесненные процессоры в отдельном потоке: их `Drop` ждёт остановки рабочих потоков нейросети
+/// и не должен задерживать аудиоцикл.
+fn drop_in_background(old: Vec<LoadedSlot>) {
+    if old.is_empty() {
+        return;
+    }
+    let _ = thread::Builder::new()
+        .name("vc-slot-drop".to_string())
+        .spawn(move || drop(old));
 }
 
 impl VoiceEngine {
@@ -216,14 +222,7 @@ impl VoiceEngine {
         initial_cable_in_id: Option<String>,
     ) -> Result<Self, String> {
         let initial_pool = ActivePoolRuntime::from_template(&template, &voices, factory.as_ref());
-        let empty_diag = ShmDiagnostics {
-            sample_rate: 48_000,
-            channels: 1,
-            apo_callbacks: 0,
-            overruns: 0,
-            underruns: 0,
-            mode: ApoMode::Bypass,
-        };
+        let factory_for_engine = Arc::clone(&factory);
         let initial_snapshot = EngineSnapshot {
             active_slot: initial_pool.active_slot_number(),
             voice_mod_active: initial_pool.is_voice_mod_active(),
@@ -231,8 +230,6 @@ impl VoiceEngine {
             template_name: initial_pool.template_name().to_string(),
             slots: initial_pool.slots_info(),
             noise_gate_enabled: noise_gate_cfg.enabled,
-            shm: empty_diag,
-            is_wasapi_mode: true,
         };
 
         let snapshot = Arc::new(Mutex::new(initial_snapshot));
@@ -278,19 +275,7 @@ impl VoiceEngine {
                 let sync_wasapi_state = |pool: &ActivePoolRuntime,
                                          gate_on: bool,
                                          snap: &Arc<Mutex<EngineSnapshot>>,
-                                         m: &Arc<AudioMeters>| {
-                    let diag = ShmDiagnostics {
-                        sample_rate: 48_000,
-                        channels: 1,
-                        apo_callbacks: m.apo_callbacks.load(Ordering::Relaxed),
-                        overruns: m.shm_overruns.load(Ordering::Relaxed),
-                        underruns: m.shm_underruns.load(Ordering::Relaxed),
-                        mode: if pool.is_voice_mod_active() {
-                            ApoMode::Active
-                        } else {
-                            ApoMode::Bypass
-                        },
-                    };
+                                         _m: &Arc<AudioMeters>| {
                     let updated = EngineSnapshot {
                         active_slot: pool.active_slot_number(),
                         voice_mod_active: pool.is_voice_mod_active(),
@@ -298,8 +283,6 @@ impl VoiceEngine {
                         template_name: pool.template_name().to_string(),
                         slots: pool.slots_info(),
                         noise_gate_enabled: gate_on,
-                        shm: diag,
-                        is_wasapi_mode: true,
                     };
                     if let Ok(mut guard) = snap.lock() {
                         *guard = updated.clone();
@@ -331,10 +314,16 @@ impl VoiceEngine {
                             }
                             EngineCommand::SetSlot {
                                 slot_number,
-                                profile,
+                                slot,
                                 reply,
                             } => {
-                                let res = pool.set_slot(slot_number, profile, factory.as_ref());
+                                let res = match pool.set_slot_prebuilt(slot_number, slot) {
+                                    Ok(old) => {
+                                        drop_in_background(old);
+                                        Ok(())
+                                    }
+                                    Err(e) => Err(e),
+                                };
                                 noise_gate.reset();
                                 let snap = sync_wasapi_state(
                                     &pool,
@@ -346,10 +335,11 @@ impl VoiceEngine {
                             }
                             EngineCommand::ApplyTemplate {
                                 template,
-                                voices,
+                                slots,
                                 reply,
                             } => {
-                                pool.apply_template(&template, &voices, factory.as_ref());
+                                let old = pool.apply_template_prebuilt(&template, *slots);
+                                drop_in_background(old);
                                 noise_gate.reset();
                                 let snap = sync_wasapi_state(
                                     &pool,
@@ -433,7 +423,7 @@ impl VoiceEngine {
                             && last_reopen_try.elapsed() >= Duration::from_millis(600)
                         {
                             last_reopen_try = Instant::now();
-                            if let (Some(ref mid), Some(ref cid)) =
+                            if let (Some(mid), Some(cid)) =
                                 (target_mic_id.as_ref(), target_cable_id.as_ref())
                             {
                                 cap_stream = None;
@@ -543,13 +533,13 @@ impl VoiceEngine {
                                     }
 
                                     meters_worker
-                                        .apo_callbacks
+                                        .packets
                                         .store(packet_count, Ordering::Relaxed);
                                     meters_worker
-                                        .shm_overruns
+                                        .drift_trims
                                         .store(drift_trims, Ordering::Relaxed);
                                     meters_worker
-                                        .shm_underruns
+                                        .glitches
                                         .store(glitches, Ordering::Relaxed);
                                 }
                                 Ok(_) => {
@@ -619,306 +609,7 @@ impl VoiceEngine {
             cmd_tx,
             snapshot,
             meters,
-            worker: Some(worker),
-        })
-    }
-
-    /// Запускает legacy-движок через Windows APO + Shared Memory (`apo-ipc`).
-    pub fn start(
-        template: PoolTemplate,
-        voices: HashMap<String, VoiceProfile>,
-        noise_gate_cfg: NoiseGateConfig,
-        factory: Arc<dyn ProcessorFactory>,
-    ) -> Result<Self, String> {
-        let shm_server = ShmServer::create_default()
-            .map_err(|e| format!("Не удалось открыть Shared Memory APO: {}", e))?;
-        shm_server.set_mode(ApoMode::Bypass);
-
-        let initial_pool = ActivePoolRuntime::from_template(&template, &voices, factory.as_ref());
-        let initial_diag = shm_server.diagnostics();
-        let initial_snapshot = EngineSnapshot {
-            active_slot: initial_pool.active_slot_number(),
-            voice_mod_active: initial_pool.is_voice_mod_active(),
-            template_id: initial_pool.template_id().to_string(),
-            template_name: initial_pool.template_name().to_string(),
-            slots: initial_pool.slots_info(),
-            noise_gate_enabled: noise_gate_cfg.enabled,
-            shm: initial_diag,
-            is_wasapi_mode: false,
-        };
-
-        let snapshot = Arc::new(Mutex::new(initial_snapshot));
-        let snapshot_worker = Arc::clone(&snapshot);
-        let meters = Arc::new(AudioMeters::new());
-        meters.update_shm(initial_diag);
-        let meters_worker = Arc::clone(&meters);
-        let (cmd_tx, cmd_rx) = mpsc::channel::<EngineCommand>();
-
-        let worker = thread::Builder::new()
-            .name("vc-audio-engine".to_string())
-            .spawn(move || {
-                let _timer_guard = HighResTimerGuard::acquire();
-                #[cfg(windows)]
-                unsafe {
-                    SetThreadPriority(GetCurrentThread(), 2);
-                }
-
-                let mut pool = initial_pool;
-                let mut gate_enabled = noise_gate_cfg.enabled;
-                let mut noise_gate = NoiseGate::new(noise_gate_cfg);
-                let limiter = SoftLimiter::new(0.96);
-                let mut buf = vec![0.0f32; 4096];
-
-                let mut smooth_in_db = -90.0f32;
-                let mut smooth_out_db = -90.0f32;
-                let mut last_audio_at = Instant::now() - Duration::from_secs(5);
-                let mut last_diag_at = Instant::now();
-                let mut prev_mode_active = false;
-                let mut stream_was_idle = true;
-
-                fn prefill_shm_cushion(shm: &ShmServer) {
-                    let (sr, ch) = shm.audio_format();
-                    let sr_u = sr.clamp(8_000, 192_000) as usize;
-                    let ch_u = ch.clamp(1, 8) as usize;
-                    let n_pad = ((sr_u * 30) / 1000) * ch_u;
-                    if n_pad > 0 && n_pad <= 8192 {
-                        let pad = vec![0.0f32; n_pad];
-                        shm.write_processed_samples(&pad);
-                    }
-                }
-
-                let mut sync_state = |pool: &ActivePoolRuntime,
-                                      gate_on: bool,
-                                      shm: &ShmServer,
-                                      snap: &Arc<Mutex<EngineSnapshot>>,
-                                      m: &Arc<AudioMeters>| {
-                    let now_active = pool.is_voice_mod_active();
-                    let mode = if now_active {
-                        ApoMode::Active
-                    } else {
-                        ApoMode::Bypass
-                    };
-                    if now_active && !prev_mode_active {
-                        prefill_shm_cushion(shm);
-                    }
-                    prev_mode_active = now_active;
-                    shm.set_mode(mode);
-
-                    let diag = shm.diagnostics();
-                    m.update_shm(diag);
-
-                    let updated = EngineSnapshot {
-                        active_slot: pool.active_slot_number(),
-                        voice_mod_active: pool.is_voice_mod_active(),
-                        template_id: pool.template_id().to_string(),
-                        template_name: pool.template_name().to_string(),
-                        slots: pool.slots_info(),
-                        noise_gate_enabled: gate_on,
-                        shm: diag,
-                        is_wasapi_mode: false,
-                    };
-                    if let Ok(mut guard) = snap.lock() {
-                        *guard = updated.clone();
-                    }
-                    updated
-                };
-
-                loop {
-                    let mut should_exit = false;
-                    while let Ok(cmd) = cmd_rx.try_recv() {
-                        match cmd {
-                            EngineCommand::VoiceModNext(reply) => {
-                                let slot = pool.trigger_voice_mod_next();
-                                noise_gate.reset();
-                                sync_state(
-                                    &pool,
-                                    gate_enabled,
-                                    &shm_server,
-                                    &snapshot_worker,
-                                    &meters_worker,
-                                );
-                                let _ = reply.send(slot);
-                            }
-                            EngineCommand::VoiceModOff(reply) => {
-                                let slot = pool.trigger_voice_mod_off();
-                                noise_gate.reset();
-                                sync_state(
-                                    &pool,
-                                    gate_enabled,
-                                    &shm_server,
-                                    &snapshot_worker,
-                                    &meters_worker,
-                                );
-                                let _ = reply.send(slot);
-                            }
-                            EngineCommand::SelectSlot(target, reply) => {
-                                let res = pool.select_slot(target);
-                                noise_gate.reset();
-                                sync_state(
-                                    &pool,
-                                    gate_enabled,
-                                    &shm_server,
-                                    &snapshot_worker,
-                                    &meters_worker,
-                                );
-                                let _ = reply.send(res);
-                            }
-                            EngineCommand::SetSlot {
-                                slot_number,
-                                profile,
-                                reply,
-                            } => {
-                                let res = pool.set_slot(slot_number, profile, factory.as_ref());
-                                noise_gate.reset();
-                                let snap = sync_state(
-                                    &pool,
-                                    gate_enabled,
-                                    &shm_server,
-                                    &snapshot_worker,
-                                    &meters_worker,
-                                );
-                                let _ = reply.send(res.map(|()| snap));
-                            }
-                            EngineCommand::ApplyTemplate {
-                                template,
-                                voices,
-                                reply,
-                            } => {
-                                pool.apply_template(&template, &voices, factory.as_ref());
-                                noise_gate.reset();
-                                let snap = sync_state(
-                                    &pool,
-                                    gate_enabled,
-                                    &shm_server,
-                                    &snapshot_worker,
-                                    &meters_worker,
-                                );
-                                let _ = reply.send(snap);
-                            }
-                            EngineCommand::SwapSlots(a, b, reply) => {
-                                pool.swap_slots(a, b);
-                                let snap = sync_state(
-                                    &pool,
-                                    gate_enabled,
-                                    &shm_server,
-                                    &snapshot_worker,
-                                    &meters_worker,
-                                );
-                                let _ = reply.send(snap);
-                            }
-                            EngineCommand::RenameTemplate(new_name, reply) => {
-                                pool.rename_template(new_name);
-                                let snap = sync_state(
-                                    &pool,
-                                    gate_enabled,
-                                    &shm_server,
-                                    &snapshot_worker,
-                                    &meters_worker,
-                                );
-                                let _ = reply.send(snap);
-                            }
-                            EngineCommand::UpdateNoiseGate(cfg) => {
-                                gate_enabled = cfg.enabled;
-                                noise_gate.update_config(cfg);
-                                sync_state(
-                                    &pool,
-                                    gate_enabled,
-                                    &shm_server,
-                                    &snapshot_worker,
-                                    &meters_worker,
-                                );
-                            }
-                            EngineCommand::ReconfigureWasapi { .. } => {}
-                            EngineCommand::StopStreams(reply) => {
-                                let _ = reply.send(());
-                            }
-                            EngineCommand::Shutdown => {
-                                should_exit = true;
-                                break;
-                            }
-                        }
-                    }
-
-                    if should_exit {
-                        break;
-                    }
-
-                    shm_server.tick_heartbeat();
-
-                    let n = shm_server.read_mic_samples(&mut buf);
-                    if n > 0 {
-                        let long_idle =
-                            stream_was_idle || last_audio_at.elapsed() > Duration::from_millis(2000);
-                        last_audio_at = Instant::now();
-                        let (sr, ch) = shm_server.audio_format();
-                        let channels = ch.clamp(1, 8) as usize;
-
-                        if long_idle {
-                            stream_was_idle = false;
-                            noise_gate.reset();
-                            if let Some(active) = pool.active_loaded_slot_mut() {
-                                active.processor.reset();
-                            }
-                            if pool.is_voice_mod_active() {
-                                prefill_shm_cushion(&shm_server);
-                            }
-                        }
-
-                        let in_db = chunk_rms_db(&buf[..n]);
-                        smooth_in_db = if in_db > smooth_in_db {
-                            0.65 * in_db + 0.35 * smooth_in_db
-                        } else {
-                            0.18 * in_db + 0.82 * smooth_in_db
-                        };
-
-                        if let Some(active) = pool.active_loaded_slot_mut() {
-                            noise_gate.process(&mut buf[..n], sr, channels);
-                            active.processor.process(&mut buf[..n], sr, channels);
-                            limiter.process(&mut buf[..n], active.profile.gain_db);
-                        }
-
-                        let out_db = chunk_rms_db(&buf[..n]);
-                        smooth_out_db = if out_db > smooth_out_db {
-                            0.65 * out_db + 0.35 * smooth_out_db
-                        } else {
-                            0.18 * out_db + 0.82 * smooth_out_db
-                        };
-
-                        meters_worker.update_levels(
-                            smooth_in_db,
-                            smooth_out_db,
-                            noise_gate.is_open(),
-                            true,
-                        );
-
-                        shm_server.write_processed_samples(&buf[..n]);
-                    } else {
-                        let idle_elapsed = last_audio_at.elapsed();
-                        if idle_elapsed > Duration::from_millis(2000) {
-                            stream_was_idle = true;
-                        }
-                        if idle_elapsed > Duration::from_millis(250) {
-                            smooth_in_db = (smooth_in_db - 2.5).max(-90.0);
-                            smooth_out_db = (smooth_out_db - 2.5).max(-90.0);
-                            meters_worker.update_levels(smooth_in_db, smooth_out_db, false, false);
-                        }
-                        thread::sleep(Duration::from_millis(1));
-                    }
-
-                    if last_diag_at.elapsed() >= Duration::from_millis(120) {
-                        last_diag_at = Instant::now();
-                        meters_worker.update_shm(shm_server.diagnostics());
-                    }
-                }
-
-                shm_server.set_mode(ApoMode::Bypass);
-            })
-            .map_err(|e| format!("Не удалось запустить поток аудиодвижка: {}", e))?;
-
-        Ok(Self {
-            cmd_tx,
-            snapshot,
-            meters,
+            factory: factory_for_engine,
             worker: Some(worker),
         })
     }
@@ -946,19 +637,21 @@ impl VoiceEngine {
     pub fn trigger_voice_mod_next(&self) -> usize {
         let (tx, rx) = mpsc::channel();
         let _ = self.cmd_tx.send(EngineCommand::VoiceModNext(tx));
-        rx.recv().unwrap_or(1)
+        rx.recv_timeout(Duration::from_millis(2_500))
+            .unwrap_or_else(|_| self.snapshot().active_slot)
     }
 
     pub fn trigger_voice_mod_off(&self) -> usize {
         let (tx, rx) = mpsc::channel();
         let _ = self.cmd_tx.send(EngineCommand::VoiceModOff(tx));
-        rx.recv().unwrap_or(1)
+        rx.recv_timeout(Duration::from_millis(2_500))
+            .unwrap_or_else(|_| self.snapshot().active_slot)
     }
 
     pub fn select_slot(&self, slot_number: usize) -> Option<usize> {
         let (tx, rx) = mpsc::channel();
         let _ = self.cmd_tx.send(EngineCommand::SelectSlot(slot_number, tx));
-        rx.recv().ok().flatten()
+        rx.recv_timeout(Duration::from_millis(2_500)).ok().flatten()
     }
 
     pub fn set_slot(
@@ -966,10 +659,14 @@ impl VoiceEngine {
         slot_number: usize,
         profile: Option<VoiceProfile>,
     ) -> Result<EngineSnapshot, String> {
+        // Проверяем номер заранее, чтобы не загружать нейросеть зря.
+        ActivePoolRuntime::validate_slot_number(slot_number)?;
+        // Тяжёлая сборка (загрузка модели) — здесь, в вызывающем потоке; аудиопоток получает готовый слот.
+        let slot = profile.map(|p| build_slot(p, self.factory.as_ref()));
         let (tx, rx) = mpsc::channel();
         let _ = self.cmd_tx.send(EngineCommand::SetSlot {
             slot_number,
-            profile,
+            slot,
             reply: tx,
         });
         rx.recv()
@@ -981,10 +678,11 @@ impl VoiceEngine {
         template: PoolTemplate,
         voices: HashMap<String, VoiceProfile>,
     ) -> EngineSnapshot {
+        let slots = build_template_slots(&template, &voices, self.factory.as_ref());
         let (tx, rx) = mpsc::channel();
         let _ = self.cmd_tx.send(EngineCommand::ApplyTemplate {
             template,
-            voices,
+            slots: Box::new(slots),
             reply: tx,
         });
         rx.recv().unwrap_or_else(|_| self.snapshot())

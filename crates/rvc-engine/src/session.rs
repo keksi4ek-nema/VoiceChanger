@@ -1,37 +1,90 @@
 use std::path::{Path, PathBuf};
-use std::sync::Once;
+use std::sync::OnceLock;
 
 use ort::execution_providers::DirectMLExecutionProvider;
 use ort::session::Session;
 
-static INIT_ORT_ENV: Once = Once::new();
+static ORT_DLL_INIT: OnceLock<Result<PathBuf, String>> = OnceLock::new();
 
-fn ensure_ort_dylib_env() {
-    INIT_ORT_ENV.call_once(|| {
-        if std::env::var_os("ORT_DYLIB_PATH").is_some() {
-            return;
+/// Явно находит и фиксирует путь к `onnxruntime.dll` (совместимой с `ort 2.0.0-rc.10`)
+/// рядом с программой или в `libs/ort/`, чтобы Windows не подхватила чужую несовместимую DLL из PATH.
+fn ensure_ort_dylib_env() -> Result<&'static PathBuf, String> {
+    let res = ORT_DLL_INIT.get_or_init(|| {
+        if let Some(explicit) = std::env::var_os("ORT_DYLIB_PATH") {
+            let p = PathBuf::from(explicit);
+            if p.is_file() {
+                if let Some(dir) = p.parent() {
+                    prepend_to_path(dir);
+                }
+                vc_core::log_info(
+                    "rvc-ort",
+                    format!("Используется onnxruntime.dll из ORT_DYLIB_PATH: {}", p.display()),
+                );
+                return Ok(p);
+            }
+            let msg = format!(
+                "В переменной ORT_DYLIB_PATH указан несуществующий файл: {}",
+                p.display()
+            );
+            vc_core::log_error("rvc-ort", &msg, None);
+            return Err(msg);
         }
 
         let mut candidates: Vec<PathBuf> = Vec::new();
         if let Ok(exe) = std::env::current_exe() {
             if let Some(dir) = exe.parent() {
                 candidates.push(dir.join("onnxruntime.dll"));
+                candidates.push(dir.join("libs").join("ort").join("onnxruntime.dll"));
+            }
+            // Поддержка dev-запуска из target/debug или target/release (поднимаемся к корню проекта)
+            for anc in exe.ancestors().skip(2).take(3) {
+                candidates.push(anc.join("libs").join("ort").join("onnxruntime.dll"));
             }
         }
         if let Ok(cwd) = std::env::current_dir() {
+            candidates.push(cwd.join("onnxruntime.dll"));
             candidates.push(cwd.join("libs").join("ort").join("onnxruntime.dll"));
             candidates.push(cwd.join("target").join("release").join("onnxruntime.dll"));
         }
 
-        if let Some(dll_path) = candidates.into_iter().find(|p| p.exists()) {
+        if let Some(dll_path) = candidates.into_iter().find(|p| p.is_file()) {
             if let Some(dir) = dll_path.parent() {
-                let current_path = std::env::var("PATH").unwrap_or_default();
-                let new_path = format!("{};{}", dir.display(), current_path);
-                std::env::set_var("PATH", new_path);
+                prepend_to_path(dir);
             }
             std::env::set_var("ORT_DYLIB_PATH", &dll_path);
+            vc_core::log_info(
+                "rvc-ort",
+                format!("Загружается локальный ONNX Runtime: {}", dll_path.display()),
+            );
+            return Ok(dll_path);
         }
+
+        let msg = "Не найдена библиотека onnxruntime.dll (требуется версия, совместимая с ort 2.0.0-rc.10).                    Поместите onnxruntime.dll и DirectML.dll рядом с vc-ui.exe или в папку libs/ort/."
+            .to_string();
+        vc_core::log_error("rvc-ort", &msg, None);
+        Err(msg)
     });
+
+    match res {
+        Ok(p) => Ok(p),
+        Err(e) => Err(e.clone()),
+    }
+}
+
+fn prepend_to_path(dir: &Path) {
+    let dir_str = dir.display().to_string();
+    let current_path = std::env::var("PATH").unwrap_or_default();
+    let already = current_path
+        .split(';')
+        .any(|part| part.eq_ignore_ascii_case(&dir_str));
+    if !already {
+        let new_path = if current_path.is_empty() {
+            dir_str
+        } else {
+            format!("{};{}", dir_str, current_path)
+        };
+        std::env::set_var("PATH", new_path);
+    }
 }
 
 /// Подбирает `.fp16.onnx` рядом с FP32-файлом, если включён DirectML + FP16.
@@ -57,7 +110,7 @@ pub fn build_ort_session(
         return Err(format!("ONNX-файл не найден: {}", fp32_model_path.display()));
     }
 
-    ensure_ort_dylib_env();
+    let dll_path = ensure_ort_dylib_env()?;
 
     if use_directml {
         let (chosen_path, is_fp16) = resolve_model_precision_path(fp32_model_path, use_fp16);
@@ -83,11 +136,14 @@ pub fn build_ort_session(
                 return Ok((session, tag));
             }
             Err(err) => {
-                eprintln!(
-                    "[rvc-engine] DirectML ({}) недоступен для {} ({}), пробуем запасной режим.",
-                    if is_fp16 { "FP16" } else { "FP32" },
-                    chosen_path.display(),
-                    err
+                vc_core::log_warn(
+                    "rvc-ort",
+                    format!(
+                        "DirectML ({}) недоступен для {} ({}), пробуем запасной режим.",
+                        if is_fp16 { "FP16" } else { "FP32" },
+                        chosen_path.display(),
+                        err
+                    ),
                 );
                 if is_fp16 {
                     let retry_fp32 = (|| -> ort::Result<Session> {
@@ -114,7 +170,16 @@ pub fn build_ort_session(
         .and_then(|b| b.with_intra_threads(threads))
         .and_then(|b| b.with_inter_threads(1))
         .and_then(|b| b.commit_from_file(fp32_model_path))
-        .map_err(|e| format!("Не удалось загрузить ONNX {}: {}", fp32_model_path.display(), e))?;
+        .map_err(|e| {
+            let msg = format!(
+                "Не удалось загрузить ONNX {} (DLL: {}; проверьте, что версия onnxruntime.dll совместима с ort 2.0.0-rc.10): {}",
+                fp32_model_path.display(),
+                dll_path.display(),
+                e
+            );
+            vc_core::log_error("rvc-ort", "Ошибка инициализации ONNX Runtime", Some(msg.clone()));
+            msg
+        })?;
 
     Ok((cpu_session, "CPU"))
 }

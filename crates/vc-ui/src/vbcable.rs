@@ -196,59 +196,6 @@ fn set_status(state: &Arc<Mutex<VbCableInstallState>>, msg: impl Into<String>) {
     g.status_text = msg.into();
 }
 
-/// Если на микрофоне остался старый системный драйвер из прошлых версий, собираем его GUID в Rust
-/// (чтобы передать в PowerShell только чистый ASCII без кириллицы!).
-fn detect_legacy_guids_to_clean(root_dir: &Path) -> (Option<PathBuf>, Vec<String>) {
-    let ctl = [
-        std::env::current_exe()
-            .ok()
-            .and_then(|e| e.parent().map(|d| d.join("apo-ctl.exe"))),
-        Some(root_dir.join("target/release/apo-ctl.exe")),
-        Some(root_dir.join("target/debug/apo-ctl.exe")),
-        Some(root_dir.join("apo-ctl.exe")),
-    ]
-    .into_iter()
-    .flatten()
-    .find(|p| p.exists());
-
-    let Some(ctl_path) = ctl else {
-        return (None, Vec::new());
-    };
-
-    let mut cmd = Command::new(&ctl_path);
-    cmd.arg("list");
-    #[cfg(windows)]
-    {
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-
-    let Ok(out) = cmd.output() else {
-        return (Some(ctl_path), Vec::new());
-    };
-
-    let txt = String::from_utf8_lossy(&out.stdout);
-    let mut guids = Vec::new();
-    let mut marked = false;
-    for line in txt.lines() {
-        let t = line.trim();
-        if t.starts_with('[') {
-            marked = t.contains("УСТАНОВЛЕН");
-        } else if marked {
-            if let Some(rest) = t.strip_prefix("GUID:") {
-                let clean = rest
-                    .trim()
-                    .trim_matches(|c| c == '{' || c == '}')
-                    .to_string();
-                if !clean.is_empty() && clean.is_ascii() {
-                    guids.push(clean);
-                }
-                marked = false;
-            }
-        }
-    }
-    (Some(ctl_path), guids)
-}
-
 fn ps_single_quote(s: &str) -> String {
     s.replace('\'', "''")
 }
@@ -298,21 +245,6 @@ fn run_install_blocking(
         }
     }
 
-    let (legacy_ctl, legacy_guids) = detect_legacy_guids_to_clean(root_dir);
-    let legacy_ctl_str = legacy_ctl
-        .as_ref()
-        .map(|p| ps_single_quote(&p.display().to_string()))
-        .unwrap_or_default();
-    let legacy_guids_ps = if legacy_guids.is_empty() {
-        "@()".to_string()
-    } else {
-        let quoted: Vec<String> = legacy_guids
-            .iter()
-            .map(|g| format!("'{}'", ps_single_quote(g)))
-            .collect();
-        format!("@({})", quoted.join(", "))
-    };
-
     let force_extract = if local_zip_to_extract.is_some() { "$true" } else { "$false" };
     let direct_exe = local_exe_path
         .as_ref()
@@ -329,8 +261,6 @@ $logFile = '{log_file}'
 $zipPath = Join-Path $vbDir 'VBCABLE_Driver_Pack.zip'
 $directExe = '{direct_exe}'
 $forceExtract = {force_extract}
-$legacyCtl = '{legacy_ctl}'
-$legacyGuids = {legacy_guids}
 
 function Write-Log([string]$msg) {{
     $ts = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss')
@@ -402,22 +332,18 @@ try {{
         }}
     }}
 
+    $sig = Get-AuthenticodeSignature -FilePath $setupExe
+    $signer = ''
+    if ($sig.SignerCertificate) {{ $signer = $sig.SignerCertificate.Subject }}
+    Write-Log "Authenticode: status=$($sig.Status) signer=$signer"
+    if ($sig.Status -ne 'Valid' -or $signer -notmatch 'BUREL VINCENT|VB-Audio|Vincent Burel') {{
+        throw "SIGNATURE_INVALID: status=$($sig.Status) signer=$signer"
+    }}
+
     $workDir = Split-Path -Parent $setupExe
     Write-Log "Running silent install: $setupExe -i -h (cwd=$workDir)"
     $p = Start-Process -FilePath $setupExe -ArgumentList @('-i', '-h') -WorkingDirectory $workDir -Wait -PassThru
     Write-Log "VBCABLE_Setup_x64.exe finished with ExitCode=$($p.ExitCode)"
-
-    if ($legacyCtl -and (Test-Path $legacyCtl) -and ($legacyGuids.Count -gt 0)) {{
-        foreach ($g in $legacyGuids) {{
-            Write-Log "Cleaning legacy audio hook for GUID $g ..."
-            try {{
-                & $legacyCtl restore --guid $g | Out-Null
-                Write-Log "Cleaned GUID $g OK"
-            }} catch {{
-                Write-Log "Cleanup warning for GUID $g : $($_.Exception.Message)"
-            }}
-        }}
-    }}
 
     Write-Log "DONE OK"
     exit 0
@@ -432,8 +358,6 @@ try {{
         log_file = ps_single_quote(&log_path.display().to_string()),
         direct_exe = direct_exe,
         force_extract = force_extract,
-        legacy_ctl = legacy_ctl_str,
-        legacy_guids = legacy_guids_ps,
     );
 
     fs::write(&script_path, script.as_bytes()).map_err(|e| {
@@ -494,8 +418,23 @@ try {{
         let fatal_line = install_log
             .lines()
             .rev()
-            .find(|l| l.contains("FATAL ERROR") || l.contains("DOWNLOAD_FAILED"))
+            .find(|l| {
+                l.contains("FATAL ERROR")
+                    || l.contains("DOWNLOAD_FAILED")
+                    || l.contains("SIGNATURE_INVALID")
+            })
             .map(|s| s.to_string());
+
+        if install_log.contains("SIGNATURE_INVALID") {
+            return Err((
+                "Проверка цифровой подписи установщика VB-Cable не пройдена — запуск заблокирован.".to_string(),
+                Some(
+                    fatal_line.unwrap_or_else(|| {
+                        "Ожидается действительная подпись разработчика VB-Audio (BUREL VINCENT). Скачайте официальный архив с https://vb-audio.com/Cable/.".to_string()
+                    }),
+                ),
+            ));
+        }
 
         if install_log.contains("DOWNLOAD_FAILED") {
             return Err((

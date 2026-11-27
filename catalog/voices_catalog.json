@@ -2,20 +2,23 @@
   "version": 1,
   "repo_url": "https://github.com/keksi4ek-nema/VoiceChanger",
   "converter_zip_url": "https://github.com/keksi4ek-nema/VoiceChanger/releases/download/v1.0.0/rvc-converter-addon-v1.zip",
+  "converter_zip_sha256": "5f712d13e9f9260d0f7de662a78af66318bf6f7bbc2977d5335f3ac5a2b6f7f8",
   "base_models": [
     {
       "filename": "vec-768-layer-12.onnx",
       "name": "ContentVec v2 (энкодер речи)",
       "description": "Базовый модуль извлечения речи для реалистичных голосов.",
       "size_mb": 360.0,
-      "url": "https://github.com/keksi4ek-nema/VoiceChanger/releases/download/v1.0.0/vec-768-layer-12.onnx"
+      "url": "https://github.com/keksi4ek-nema/VoiceChanger/releases/download/v1.0.0/vec-768-layer-12.onnx",
+      "sha256": "a374bb947901478d78d081a21dc5e033e8be9a68b0361d85fae58c283b4cf325"
     },
     {
       "filename": "rmvpe.onnx",
       "name": "RMVPE (детектор интонации)",
       "description": "Модуль точного определения интонации и высоты голоса.",
       "size_mb": 173.0,
-      "url": "https://github.com/keksi4ek-nema/VoiceChanger/releases/download/v1.0.0/rmvpe.onnx"
+      "url": "https://github.com/keksi4ek-nema/VoiceChanger/releases/download/v1.0.0/rmvpe.onnx",
+      "sha256": "5370e71ac80af8b4b7c793d27efd51fd8bf962de3a7ede0766dac0befa3660fd"
     }
   ],
   "voices": [
@@ -27,7 +30,9 @@
       "author": "keksi4ek-nema",
       "size_mb": 68.0,
       "model_url": "https://github.com/keksi4ek-nema/VoiceChanger/releases/download/v1.0.0/voice-zhirinovsky-v1.zip",
+      "sha256": "8a49e15045fe74ca4d902594d78aa74dbaa6c4d83b663b8e259a0052f78eacaa",
       "index_url": null,
+      "index_sha256": null,
       "meta_url": null,
       "icon_url": null,
       "pitch_semitones": 0,

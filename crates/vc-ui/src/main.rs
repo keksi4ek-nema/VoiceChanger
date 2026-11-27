@@ -77,6 +77,15 @@ fn main() -> eframe::Result<()> {
         std::thread::sleep(Duration::from_millis(180));
     }
 
+    // Вторая копия запустила бы второй аудиодвижок: оба борются за микрофон и CABLE Input.
+    if !win32::acquire_single_instance() {
+        win32::show_error_dialog(
+            "VoIceChange",
+            "Программа уже запущена. Найдите значок VoIceChange в области уведомлений (трей) или закройте старую копию.",
+        );
+        return Ok(());
+    }
+
     vc_core::init_diagnostics(&root_dir);
     vc_core::install_panic_hook();
 

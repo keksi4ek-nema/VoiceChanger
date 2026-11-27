@@ -20,6 +20,8 @@ pub const VBCABLE_LICENSING_URL: &str = "https://vb-audio.com/Services/licensing
 pub const PROJECT_GITHUB_URL: &str = "https://github.com/keksi4ek-nema/VoiceChanger";
 pub const DEFAULT_CONVERTER_ZIP_URL: &str =
     "https://github.com/keksi4ek-nema/VoiceChanger/releases/download/v1.0.0/rvc-converter-addon-v1.zip";
+pub const DEFAULT_CONVERTER_ZIP_SHA256: &str =
+    "5f712d13e9f9260d0f7de662a78af66318bf6f7bbc2977d5335f3ac5a2b6f7f8";
 
 /// Встроенные адреса базового движка реалистичных голосов (используются, даже если каталог ещё не обновлён).
 pub fn default_base_models() -> Vec<CatalogBaseModel> {
@@ -30,6 +32,7 @@ pub fn default_base_models() -> Vec<CatalogBaseModel> {
             description: "Базовый компонент движка реалистичных голосов.".to_string(),
             size_mb: 360.0,
             url: "https://github.com/keksi4ek-nema/VoiceChanger/releases/download/v1.0.0/vec-768-layer-12.onnx".to_string(),
+            sha256: Some("a374bb947901478d78d081a21dc5e033e8be9a68b0361d85fae58c283b4cf325".to_string()),
         },
         CatalogBaseModel {
             filename: "rmvpe.onnx".to_string(),
@@ -37,6 +40,7 @@ pub fn default_base_models() -> Vec<CatalogBaseModel> {
             description: "Компонент точной передачи высоты и интонаций голоса.".to_string(),
             size_mb: 173.0,
             url: "https://github.com/keksi4ek-nema/VoiceChanger/releases/download/v1.0.0/rmvpe.onnx".to_string(),
+            sha256: Some("5370e71ac80af8b4b7c793d27efd51fd8bf962de3a7ede0766dac0befa3660fd".to_string()),
         },
     ]
 }
@@ -67,6 +71,9 @@ pub struct CatalogBaseModel {
     #[serde(default)]
     pub size_mb: f32,
     pub url: String,
+    /// SHA-256 файла (64 hex-символа). Скачанный файл с другой суммой удаляется.
+    #[serde(default)]
+    pub sha256: Option<String>,
 }
 
 /// Запись о готовом голосе в каталоге GitHub.
@@ -84,8 +91,14 @@ pub struct CatalogVoiceItem {
     pub size_mb: f32,
     /// Прямой URL на `.onnx` ИЛИ на `.zip`-архив (внутри `.onnx` + опционально `.vcidx` / `.meta.json`).
     pub model_url: String,
+    /// SHA-256 файла по `model_url` (`.onnx` или `.zip`).
+    #[serde(default)]
+    pub sha256: Option<String>,
     #[serde(default)]
     pub index_url: Option<String>,
+    /// SHA-256 файла по `index_url`.
+    #[serde(default)]
+    pub index_sha256: Option<String>,
     #[serde(default)]
     pub meta_url: Option<String>,
     #[serde(default)]
@@ -132,6 +145,9 @@ pub struct VoiceCatalog {
     pub repo_url: String,
     #[serde(default)]
     pub converter_zip_url: Option<String>,
+    /// SHA-256 архива конвертера.
+    #[serde(default)]
+    pub converter_zip_sha256: Option<String>,
     #[serde(default)]
     pub base_models: Vec<CatalogBaseModel>,
     #[serde(default)]
@@ -241,9 +257,92 @@ fn ps_single_quote(s: &str) -> String {
     s.replace('\'', "''")
 }
 
+/// ID голоса из каталога приходит из сети (и адрес каталога можно заменить в настройках),
+/// поэтому в пути файловой системы допускаем только безопасные символы —
+/// иначе запись вроде `../../x` выведет файлы за пределы `models/voices`.
+fn is_safe_voice_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
+/// Проверка имени, введённого пользователем вручную: оно становится именем папки,
+/// поэтому запрещаем разделители пути, `..` и символы, недопустимые в Windows.
+fn is_safe_path_component(name: &str) -> bool {
+    let t = name.trim();
+    !t.is_empty()
+        && t.chars().count() <= 64
+        && t != "."
+        && t != ".."
+        && !t.ends_with('.')
+        && !t
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'))
+}
+
+/// `true` — устанавливать файлы без контрольной суммы в каталоге запрещено.
+/// Включите, когда во всех записях каталога проставлены sha256 (см. `tools/update_catalog_hashes.py`).
+const REQUIRE_CHECKSUMS: bool = true;
+
+/// Сверяет SHA-256 скачанного файла с суммой из каталога. При несовпадении файл удаляется.
+fn verify_download(
+    path: &Path,
+    expected: Option<&str>,
+    label: &str,
+    state: &Arc<Mutex<AddonJobState>>,
+) -> Result<(), String> {
+    let declared = expected.map(|s| s.trim()).filter(|s| !s.is_empty());
+    let Some(declared) = declared else {
+        if REQUIRE_CHECKSUMS {
+            let _ = fs::remove_file(path);
+            return Err(format!(
+                "Для «{}» в каталоге не указана контрольная сумма SHA-256 — установка запрещена.",
+                label
+            ));
+        }
+        push_job_log(
+            state,
+            format!("Внимание: для «{}» не указана контрольная сумма — целостность не проверена.", label),
+        );
+        vc_core::log_warn("addons", format!("Нет SHA-256 для «{}» — файл не проверен.", label));
+        return Ok(());
+    };
+    let Some(exp) = vc_core::normalize_sha256(declared) else {
+        let _ = fs::remove_file(path);
+        return Err(format!("Некорректная контрольная сумма SHA-256 в каталоге для «{}».", label));
+    };
+    push_job_log(state, format!("Проверка контрольной суммы: {}...", label));
+    let actual = vc_core::sha256_file(path)?;
+    if actual != exp {
+        let _ = fs::remove_file(path);
+        vc_core::log_error(
+            "addons",
+            format!("Контрольная сумма не совпала: {}", label),
+            Some(format!("ожидалось {}, получено {}", exp, actual)),
+        );
+        return Err(format!(
+            "Контрольная сумма файла «{}» не совпала — файл повреждён или подменён и был удалён.",
+            label
+        ));
+    }
+    Ok(())
+}
+
+/// Скачивать разрешаем только по HTTPS (и не принимаем строки, похожие на ключи командной строки).
+fn ensure_https(url: &str) -> Result<(), String> {
+    if url.trim().to_ascii_lowercase().starts_with("https://") {
+        Ok(())
+    } else {
+        Err(format!("Разрешены только HTTPS-ссылки, получено: {}", url))
+    }
+}
+
 /// Надёжно скачивает файл по HTTPS: сначала через встроенный в Windows `curl.exe`,
 /// при неудаче — через PowerShell `System.Net.WebClient` (TLS 1.2/1.3).
 fn download_url_to_file(url: &str, dest: &Path) -> Result<(), String> {
+    ensure_https(url)?;
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent)
             .map_err(|e| format!("Не удалось создать папку {}: {}", parent.display(), e))?;
@@ -259,6 +358,10 @@ fn download_url_to_file(url: &str, dest: &Path) -> Result<(), String> {
         "2",
         "--connect-timeout",
         "12",
+        "--proto",
+        "=https",
+        "--proto-redir",
+        "=https",
         "-A",
         "VoIceChange-Manager/1.0",
         "-o",
@@ -330,6 +433,7 @@ fn compact_single_line(raw: &str) -> String {
 }
 
 fn download_url_to_string(url: &str) -> Result<String, String> {
+    ensure_https(url)?;
     let mut curl = Command::new("curl.exe");
     curl.args([
         "-fsSL",
@@ -337,6 +441,10 @@ fn download_url_to_string(url: &str) -> Result<String, String> {
         "6",
         "--max-time",
         "10",
+        "--proto",
+        "=https",
+        "--proto-redir",
+        "=https",
         "-A",
         "VoIceChange-Manager/1.0",
         url,
@@ -392,10 +500,11 @@ fn download_url_to_string(url: &str) -> Result<String, String> {
 fn extract_zip_archive(zip_path: &Path, dst_dir: &Path) -> Result<(), String> {
     fs::create_dir_all(dst_dir)
         .map_err(|e| format!("Не удалось создать папку {}: {}", dst_dir.display(), e))?;
+    // Распаковка с проверкой каждого пути: запись в архиве вида `..\..\x` не должна выйти за пределы папки назначения.
     let ps_cmd = format!(
-        "$ErrorActionPreference='Stop'; Expand-Archive -Path '{}' -DestinationPath '{}' -Force",
-        ps_single_quote(&zip_path.display().to_string()),
-        ps_single_quote(&dst_dir.display().to_string()),
+        r#"$ErrorActionPreference='Stop'; Add-Type -AssemblyName System.IO.Compression.FileSystem; $dst=[IO.Path]::GetFullPath('{dst}'); if(-not $dst.EndsWith('\')){{ $dst+='\' }}; $zip=[IO.Compression.ZipFile]::OpenRead('{zip}'); try {{ foreach($e in $zip.Entries){{ $t=[IO.Path]::GetFullPath([IO.Path]::Combine($dst,$e.FullName)); if(-not $t.StartsWith($dst,[StringComparison]::OrdinalIgnoreCase)){{ throw ('Unsafe path in archive: '+$e.FullName) }}; if($e.FullName.EndsWith('/')){{ [IO.Directory]::CreateDirectory($t) | Out-Null }} else {{ [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($t)) | Out-Null; [IO.Compression.ZipFileExtensions]::ExtractToFile($e,$t,$true) }} }} }} finally {{ $zip.Dispose() }}"#,
+        zip = ps_single_quote(&zip_path.display().to_string()),
+        dst = ps_single_quote(&dst_dir.display().to_string()),
     );
     let mut ps = Command::new("powershell.exe");
     ps.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &ps_cmd])
@@ -415,8 +524,41 @@ fn extract_zip_archive(zip_path: &Path, dst_dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Загружает каталог голосов напрямую с официального репозитория GitHub (в фоне).
+/// Читает каталог, поставляемый вместе с программой (`catalog/voices_catalog.json`). Сеть не используется.
+pub fn load_local_catalog(root_dir: &Path) -> Result<VoiceCatalog, String> {
+    let path = root_dir.join("catalog").join("voices_catalog.json");
+    let text = fs::read_to_string(&path)
+        .map_err(|e| format!("Не удалось прочитать {}: {}", path.display(), e))?;
+    serde_json::from_str::<VoiceCatalog>(text.trim_start_matches('\u{feff}'))
+        .map_err(|e| format!("Ошибка формата {}: {}", path.display(), e))
+}
+
+/// Показывает встроенный каталог без обращения к интернету (файл крошечный — читается мгновенно).
+pub fn load_local_catalog_into(root_dir: &Path, state: &Arc<Mutex<CatalogFetchState>>) {
+    let res = load_local_catalog(root_dir);
+    let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
+    g.loading = false;
+    g.loaded_from_remote = false;
+    match res {
+        Ok(cat) => {
+            g.error = None;
+            g.catalog = Some(cat);
+        }
+        Err(e) => {
+            vc_core::log_warn("addons", format!("Встроенный каталог недоступен: {}", e));
+            g.catalog = None;
+            g.error = Some(
+                "Встроенный каталог не найден. Нажмите «Обновить каталог», чтобы загрузить список из интернета."
+                    .to_string(),
+            );
+        }
+    }
+}
+
+/// Обновляет каталог из интернета — ТОЛЬКО по нажатию пользователя «Обновить каталог» (в фоне).
+/// Если сеть недоступна, остаётся встроенный каталог.
 pub fn spawn_fetch_catalog(
+    root_dir: PathBuf,
     catalog_url: String,
     state: Arc<Mutex<CatalogFetchState>>,
 ) {
@@ -458,14 +600,26 @@ pub fn spawn_fetch_catalog(
                         "addons",
                         format!("Онлайн-каталог недоступен: {}", remote_err),
                     );
-                    let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
-                    g.loading = false;
-                    g.loaded_from_remote = false;
-                    g.catalog = None;
-                    g.error = Some(
-                        "Не можем связаться с официальным сайтом. Проверьте подключение к интернету и нажмите «Обновить каталог»."
-                            .to_string(),
-                    );
+                    // Сеть недоступна — не оставляем пользователя без списка: показываем встроенный каталог.
+                    match load_local_catalog(&root_dir) {
+                        Ok(local) => {
+                            let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
+                            g.loading = false;
+                            g.loaded_from_remote = false;
+                            g.catalog = Some(local);
+                            g.error = None;
+                        }
+                        Err(_) => {
+                            let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
+                            g.loading = false;
+                            g.loaded_from_remote = false;
+                            g.catalog = None;
+                            g.error = Some(
+                                "Не можем связаться с сервером каталога. Проверьте подключение к интернету и нажмите «Обновить каталог»."
+                                    .to_string(),
+                            );
+                        }
+                    }
                 }
             }
         });
@@ -554,6 +708,12 @@ fn install_catalog_voice_blocking(
     item: &CatalogVoiceItem,
     state: &Arc<Mutex<AddonJobState>>,
 ) -> Result<(), String> {
+    if !is_safe_voice_id(&item.id) {
+        return Err(format!(
+            "Недопустимый идентификатор голоса в каталоге: «{}» (разрешены латинские буквы, цифры, «_» и «-»).",
+            item.id
+        ));
+    }
     let voice_dir = root_dir.join("models").join("voices").join(&item.id);
     fs::create_dir_all(&voice_dir)
         .map_err(|e| format!("Не удалось создать папку модели: {}", e))?;
@@ -566,6 +726,7 @@ fn install_catalog_voice_blocking(
                 format!("Скачивание архива модели ({:.0} МБ)...", item.size_mb),
             );
             download_url_to_file(&item.model_url, &zip_dst)?;
+            verify_download(&zip_dst, item.sha256.as_deref(), &item.name, state)?;
             push_job_log(state, "Распаковка архива модели...");
             extract_zip_archive(&zip_dst, &voice_dir)?;
             let _ = fs::remove_file(&zip_dst);
@@ -581,6 +742,7 @@ fn install_catalog_voice_blocking(
                 format!("Скачивание нейросети ({:.0} МБ)...", item.size_mb),
             );
             download_url_to_file(&item.model_url, &onnx_dst)?;
+            verify_download(&onnx_dst, item.sha256.as_deref(), &item.name, state)?;
 
             if let Some(ref meta_url) = item.meta_url {
                 if !meta_url.trim().is_empty() {
@@ -595,6 +757,7 @@ fn install_catalog_voice_blocking(
                     push_job_log(state, "Скачивание файла оттенков тембра (.vcidx)...");
                     let idx_dst = voice_dir.join(format!("{}.vcidx", item.id));
                     download_url_to_file(idx_url, &idx_dst)?;
+                    verify_download(&idx_dst, item.index_sha256.as_deref(), "индекс тембра (.vcidx)", state)?;
                     idx_opt = Some(idx_dst);
                 }
             }
@@ -691,6 +854,10 @@ pub fn spawn_install_base_models(
                     err_opt = Some(e);
                     break;
                 }
+                if let Err(e) = verify_download(&dst, m.sha256.as_deref(), &m.name, &state) {
+                    err_opt = Some(e);
+                    break;
+                }
             }
             let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
             g.running = false;
@@ -725,6 +892,7 @@ pub fn spawn_install_base_models(
 pub fn spawn_install_converter_addon(
     root_dir: PathBuf,
     converter_zip_url: Option<String>,
+    converter_zip_sha256: Option<String>,
     state: Arc<Mutex<AddonJobState>>,
 ) {
     {
@@ -742,7 +910,12 @@ pub fn spawn_install_converter_addon(
     let spawn_res = thread::Builder::new()
         .name("vc-install-converter".to_string())
         .spawn(move || {
-            let res = install_converter_blocking(&root_dir, converter_zip_url.as_deref(), &state);
+            let res = install_converter_blocking(
+                &root_dir,
+                converter_zip_url.as_deref(),
+                converter_zip_sha256.as_deref(),
+                &state,
+            );
             let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
             g.running = false;
             match res {
@@ -785,7 +958,7 @@ fn run_cmd_stream_logs(
         .map_err(|e| format!("{}: не удалось запустить процесс ({})", step_label, e))?;
 
     if let Some(stdout) = child.stdout.take() {
-        for line in BufReader::new(stdout).lines().flatten() {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
             if !line.trim().is_empty() {
                 push_job_log(state, line);
             }
@@ -793,7 +966,7 @@ fn run_cmd_stream_logs(
     }
     let mut last_err = String::new();
     if let Some(stderr) = child.stderr.take() {
-        for line in BufReader::new(stderr).lines().flatten() {
+        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
             if !line.trim().is_empty() {
                 last_err = line.clone();
                 push_job_log(state, format!("[stderr] {}", line));
@@ -814,6 +987,7 @@ fn run_cmd_stream_logs(
 fn install_converter_blocking(
     root_dir: &Path,
     converter_zip_url: Option<&str>,
+    converter_zip_sha256: Option<&str>,
     state: &Arc<Mutex<AddonJobState>>,
 ) -> Result<(), String> {
     let conv_dir = root_dir.join("tools").join("rvc-converter");
@@ -826,6 +1000,7 @@ fn install_converter_blocking(
             push_job_log(state, "Скачивание модуля конвертера с GitHub...");
             let zip_dst = conv_dir.join("rvc_converter_addon.zip");
             download_url_to_file(url, &zip_dst)?;
+            verify_download(&zip_dst, converter_zip_sha256, "модуль конвертера", state)?;
             push_job_log(state, "Распаковка файлов конвертера...");
             extract_zip_archive(&zip_dst, &conv_dir)?;
             let _ = fs::remove_file(&zip_dst);
@@ -876,13 +1051,15 @@ fn install_converter_blocking(
         inst_cmd.arg("-r").arg(&req_path);
     } else {
         inst_cmd.args([
-            "torch",
-            "onnx",
-            "onnxruntime",
-            "onnxconverter-common",
-            "numpy",
-            "faiss-cpu",
-            "pyyaml",
+            "torch>=2.2.2,<2.7.0",
+            "numpy>=1.26.4,<2.2.0",
+            "onnx>=1.16.0,<1.18.0",
+            "onnxruntime>=1.19.2,<1.21.0",
+            "onnxconverter-common>=1.14.0,<1.15.0",
+            "faiss-cpu>=1.8.0,<1.10.0",
+            "transformers>=4.40.0,<4.50.0",
+            "huggingface-hub>=0.23.0,<0.30.0",
+            "PyYAML>=6.0.1,<6.1",
         ]);
     }
     run_cmd_stream_logs(inst_cmd, state, "Установка зависимостей конвертера")?;
@@ -918,6 +1095,12 @@ pub fn import_ready_onnx_voice(
     };
     if clean_id.is_empty() {
         return Err("Укажите идентификатор голоса.".to_string());
+    }
+    if !is_safe_path_component(&clean_id) {
+        return Err(
+            "Идентификатор голоса не должен содержать символы \\ / : * ? \" < > | и не может быть «..»."
+                .to_string(),
+        );
     }
     let voice_dir = root_dir.join("models").join("voices").join(&clean_id);
     fs::create_dir_all(&voice_dir)

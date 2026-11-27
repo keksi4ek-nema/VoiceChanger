@@ -25,10 +25,10 @@ jobs:
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
             target/
-          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.toml') }}
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.toml', '**/Cargo.lock') }}
 
-      - name: Check workspace compilation (vc-core, rvc-engine, vc-ui)
-        run: cargo check -p vc-core -p rvc-engine -p vc-ui
+      - name: Check workspace compilation
+        run: cargo check --workspace
 
-      - name: Run unit tests (vc-core)
-        run: cargo test -p vc-core
+      - name: Run unit tests
+        run: cargo test --workspace

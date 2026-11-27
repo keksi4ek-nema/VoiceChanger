@@ -85,6 +85,36 @@ impl VcIndex {
             ));
         }
 
+        // Защита от повреждённых или подменённых файлов: заголовок не должен требовать больше данных,
+        // чем реально лежит в файле (иначе — гигантское выделение памяти и аварийное закрытие программы).
+        const MAX_DIM: usize = 4096;
+        const MAX_CLUSTERS: usize = 65_536;
+        if dim > MAX_DIM || n_clusters > MAX_CLUSTERS {
+            return Err(format!(
+                "Недопустимые размеры .vcidx в {}: dim={}, clusters={}",
+                path.display(),
+                dim,
+                n_clusters
+            ));
+        }
+        let file_len = file
+            .metadata()
+            .map(|m| m.len())
+            .map_err(|e| format!("Не удалось определить размер {}: {}", path.display(), e))?;
+        let mut expected_len: u64 = 32;
+        if n_clusters > 0 {
+            expected_len += (n_clusters as u64) * (dim as u64) * 4 + ((n_clusters as u64) + 1) * 4;
+        }
+        expected_len += (n_vectors as u64) * (dim as u64) * 2;
+        if expected_len > file_len {
+            return Err(format!(
+                "Файл .vcidx обрезан или повреждён ({}): ожидается {} байт, найдено {}",
+                path.display(),
+                expected_len,
+                file_len
+            ));
+        }
+
         let mut centroids = Vec::new();
         let mut offsets = Vec::new();
         if n_clusters > 0 {
@@ -103,6 +133,13 @@ impl VcIndex {
                 .chunks_exact(4)
                 .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
                 .collect();
+            // Таблица смещений кластеров обязана быть неубывающей и не выходить за число векторов,
+            // иначе поиск соседей упадёт с паникой в рабочем потоке нейросети.
+            if offsets.windows(2).any(|w| w[0] > w[1])
+                || offsets.last().copied().unwrap_or(0) as usize > n_vectors
+            {
+                return Err(format!("Повреждена таблица кластеров в {}", path.display()));
+            }
         }
 
         let mut v_bytes = vec![0u8; n_vectors * dim * 2];

@@ -13,12 +13,13 @@ use vc_core::{
 
 use crate::addons::{
     check_base_models_present, check_converter_status, default_base_models,
-    import_ready_onnx_voice, open_url_in_browser, spawn_detect_system_python, spawn_fetch_catalog,
+    import_ready_onnx_voice, load_local_catalog_into, open_url_in_browser,
+    spawn_detect_system_python, spawn_fetch_catalog,
     spawn_install_base_models, spawn_install_catalog_voice, spawn_install_converter_addon,
     uninstall_converter_venv, AddonJobState, CatalogFetchState, ConverterAddonStatus,
-    DEFAULT_CONVERTER_ZIP_URL, PROJECT_GITHUB_URL, VBCABLE_LICENSING_URL, VBCABLE_OFFICIAL_URL,
+    DEFAULT_CONVERTER_ZIP_SHA256, DEFAULT_CONVERTER_ZIP_URL, PROJECT_GITHUB_URL, VBCABLE_LICENSING_URL, VBCABLE_OFFICIAL_URL,
 };
-use crate::converter::{spawn_rvc_converter, ConverterJobState};
+use crate::converter::{spawn_rvc_converter, ConverterJobState, ConverterRequest};
 use crate::gfx::{
     accent_card_frame, apply_studio_theme, badge_pill, card_frame, draw_level_bar, draw_nav_icon,
     draw_pipeline_bar, draw_waveform_preview, NavIconKind, ACCENT, BG_APP, BG_CARD_ELEVATED,
@@ -66,6 +67,7 @@ struct ImportFormState {
     voice_id: String,
     voice_name: String,
     pitch_semitones: i32,
+    allow_unsafe_pickle: bool,
 }
 
 
@@ -338,8 +340,6 @@ impl VoiceChangeApp {
     fn rvc_restart_needed(&self) -> bool {
         self.configs.app.rvc != self.initial_rvc_cfg
     }
-
-    /// Безопасный перезапуск приложения (новый процесс ждёт освобождения PID, хоткеев и SHM).
 
     fn is_audio_ready(&self) -> bool {
         self.cable_endpoints.is_some() && !self.physical_mics.is_empty()
@@ -1577,10 +1577,8 @@ impl VoiceChangeApp {
                                 check_base_models_present(self.store.root_dir());
                             if !self.catalog_auto_fetched {
                                 self.catalog_auto_fetched = true;
-                                spawn_fetch_catalog(
-                                    self.configs.app.catalog_url.clone(),
-                                    Arc::clone(&self.catalog_state),
-                                );
+                                // Автоматически — только встроенный каталог (без интернета).
+                                load_local_catalog_into(self.store.root_dir(), &self.catalog_state);
                             }
                         }
                     }
@@ -3964,19 +3962,33 @@ impl VoiceChangeApp {
                                     };
                                     if let Some(pth) = self.import_form.pth_path.clone() {
                                         spawn_rvc_converter(
-                                            self.store.root_dir().to_path_buf(),
-                                            pth,
-                                            self.import_form.index_path.clone(),
-                                            vid,
-                                            self.import_form.voice_name.trim().to_string(),
-                                            self.import_form.pitch_semitones,
-                                            true,
+                                            ConverterRequest {
+                                                root_dir: self.store.root_dir().to_path_buf(),
+                                                pth_path: pth,
+                                                index_path: self.import_form.index_path.clone(),
+                                                voice_id: vid,
+                                                voice_name: self.import_form.voice_name.trim().to_string(),
+                                                pitch_semitones: self.import_form.pitch_semitones,
+                                                use_fp16: true,
+                                                allow_unsafe_pickle: self.import_form.allow_unsafe_pickle,
+                                            },
                                             Arc::clone(&self.converter_state),
                                         );
                                     }
                                 }
                                 ui.end_row();
                             });
+
+                        ui.add_space(6.0);
+                        let unsafe_col = if self.import_form.allow_unsafe_pickle { STATUS_WARN } else { TEXT_MUTED };
+                        ui.checkbox(
+                            &mut self.import_form.allow_unsafe_pickle,
+                            egui::RichText::new(
+                                "Разрешить загрузку старых чекпоинтов (.pth) в небезопасном режиме pickle (включайте только для проверенных файлов)",
+                            )
+                            .size(12.5)
+                            .color(unsafe_col),
+                        );
 
                         if conv_snap.running {
                             ui.add_space(8.0);
@@ -4023,10 +4035,8 @@ impl VoiceChangeApp {
             self.base_models_present = check_base_models_present(self.store.root_dir());
             if !self.catalog_auto_fetched {
                 self.catalog_auto_fetched = true;
-                spawn_fetch_catalog(
-                    self.configs.app.catalog_url.clone(),
-                    Arc::clone(&self.catalog_state),
-                );
+                // Автоматически — только встроенный каталог (без интернета).
+                load_local_catalog_into(self.store.root_dir(), &self.catalog_state);
             }
         }
     }
@@ -4939,12 +4949,12 @@ impl VoiceChangeApp {
             stats.target_fifo_ms,
             stats.pipe_rtf,
             stats.underruns,
-            meters.apo_callbacks,
+            meters.packets,
             meters.sample_rate,
             meters.channels,
             meters.render_pad_ms,
-            meters.shm_overruns,
-            meters.shm_underruns
+            meters.drift_trims,
+            meters.glitches
         )
     }
 
@@ -4981,13 +4991,17 @@ impl VoiceChangeApp {
                     "Обновление..."
                 } else if cat_snap.loaded_from_remote {
                     "Каталог обновлён"
+                } else if cat_snap.catalog.is_some() {
+                    "Встроенный каталог"
                 } else {
                     "Нет связи"
                 },
                 if cat_snap.loaded_from_remote {
                     STATUS_OK
-                } else {
+                } else if cat_snap.catalog.is_some() {
                     ACCENT
+                } else {
+                    STATUS_WARN
                 },
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -5496,7 +5510,9 @@ impl VoiceChangeApp {
         });
 
         if want_refresh_catalog {
+            // Единственный путь к сети для каталога — явное нажатие «Обновить каталог».
             spawn_fetch_catalog(
+                self.store.root_dir().to_path_buf(),
                 self.configs.app.catalog_url.clone(),
                 Arc::clone(&self.catalog_state),
             );
@@ -5546,15 +5562,25 @@ impl VoiceChangeApp {
             self.notify("Голос удалён.", STATUS_WARN);
         }
         if want_install_converter {
-            let zip_url = cat_snap
+            let (zip_url, zip_sha) = match cat_snap
                 .catalog
                 .as_ref()
-                .and_then(|c| c.converter_zip_url.clone())
-                .or_else(|| Some(DEFAULT_CONVERTER_ZIP_URL.to_string()));
+                .and_then(|c| {
+                    c.converter_zip_url
+                        .as_ref()
+                        .map(|u| (u.clone(), c.converter_zip_sha256.clone()))
+                }) {
+                Some((u, s)) => (Some(u), s),
+                None => (
+                    Some(DEFAULT_CONVERTER_ZIP_URL.to_string()),
+                    Some(DEFAULT_CONVERTER_ZIP_SHA256.to_string()),
+                ),
+            };
             self.addon_job_handled = false;
             spawn_install_converter_addon(
                 self.store.root_dir().to_path_buf(),
                 zip_url,
+                zip_sha,
                 Arc::clone(&self.addon_job),
             );
         }
@@ -6306,11 +6332,11 @@ impl VoiceChangeApp {
             ui.label(
                 egui::RichText::new(format!(
                     "WASAPI пакеты={} | {} Гц / {} ch | подстройки дрейфа={} | сбои потока={}",
-                    meters.apo_callbacks,
+                    meters.packets,
                     meters.sample_rate,
                     meters.channels,
-                    meters.shm_overruns,
-                    meters.shm_underruns
+                    meters.drift_trims,
+                    meters.glitches
                 ))
                 .size(13.0)
                 .monospace()
@@ -6831,8 +6857,8 @@ fn spawn_flight_recorder_thread(
                     "Обычный".to_string()
                 };
 
-                let delta_packets = m.apo_callbacks.saturating_sub(prev_packets);
-                prev_packets = m.apo_callbacks;
+                let delta_packets = m.packets.saturating_sub(prev_packets);
+                prev_packets = m.packets;
 
                 let delta_underruns = stats.underruns.saturating_sub(prev_underruns);
                 prev_underruns = stats.underruns;
@@ -6848,8 +6874,8 @@ fn spawn_flight_recorder_thread(
                     wasapi_ok: m.wasapi_connected,
                     delta_packets,
                     render_pad_ms: m.render_pad_ms,
-                    drift_trims: m.shm_overruns,
-                    glitches: m.shm_underruns,
+                    drift_trims: m.drift_trims,
+                    glitches: m.glitches,
                     block_ms: stats.block_ms,
                     s1_ms: stats.stage1_ms,
                     vec_ms: stats.vec_ms,

@@ -1,7 +1,7 @@
 # Rust build artifacts
 /target
 **/*.rs.bk
-Cargo.lock
+# Cargo.lock НЕ игнорируем: это приложение, нужны воспроизводимые сборки
 
 # Release packaging output & local helper scripts (not for GitHub repo)
 /dist/
