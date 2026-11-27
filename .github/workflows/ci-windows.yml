@@ -1,34 +1,57 @@
-name: Windows Release Check
+name: Windows CI Check
 
 on:
   push:
     branches: [ main ]
   pull_request:
     branches: [ main ]
+  workflow_dispatch:
 
 jobs:
-  build-windows:
+  check-windows:
     runs-on: windows-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install Rust toolchain
+      - name: Install Rust toolchain (with clippy)
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
 
       - name: Cache Cargo dependencies
         uses: actions/cache@v4
         with:
           path: |
-            ~/.cargo/bin/
             ~/.cargo/registry/index/
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
             target/
           key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.toml', '**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
 
-      - name: Check workspace compilation
-        run: cargo check --workspace
+      - name: Validate PowerShell scripts syntax
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $scripts = @(
+            "installer\windows\Install-VoIceChange.ps1",
+            "installer\windows\Uninstall-VoIceChange.ps1",
+            ".github\scripts\build-windows-release.ps1"
+          )
+          foreach ($sp in $scripts) {
+            $tokens = $null
+            $errs = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $sp).Path, [ref]$tokens, [ref]$errs)
+            if ($errs.Count -gt 0) {
+              throw "Syntax error in ${sp}: $($errs[0].Message)"
+            }
+            Write-Host "PowerShell syntax OK: $sp"
+          }
 
-      - name: Run unit tests
+      - name: Clippy (zero warnings policy)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run workspace unit tests
         run: cargo test --workspace
