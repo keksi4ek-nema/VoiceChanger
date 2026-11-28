@@ -96,15 +96,28 @@ fn register_safe_dll_dir(dir: &Path) {
 #[cfg(not(windows))]
 fn register_safe_dll_dir(_dir: &Path) {}
 
-/// Подбирает `.fp16.onnx` рядом с FP32-файлом, если включён DirectML + FP16.
-pub fn resolve_model_precision_path(fp32_path: &Path, prefer_fp16: bool) -> (PathBuf, bool) {
+/// Подбирает `.fp16.onnx` рядом с FP32-файлом (или корректно распознаёт уже переданный `.fp16.onnx`).
+pub fn resolve_model_precision_path(model_path: &Path, prefer_fp16: bool) -> (PathBuf, bool) {
+    let fname = model_path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    if let Some(stem) = fname.strip_suffix(".fp16.onnx") {
+        if !prefer_fp16 {
+            if let Some(parent) = model_path.parent() {
+                let fp32_sibling = parent.join(format!("{stem}.onnx"));
+                if fp32_sibling.exists() {
+                    return (fp32_sibling, false);
+                }
+            }
+        }
+        return (model_path.to_path_buf(), true);
+    }
+
     if prefer_fp16 {
-        let fp16_path = fp32_path.with_extension("fp16.onnx");
+        let fp16_path = model_path.with_extension("fp16.onnx");
         if fp16_path.exists() {
             return (fp16_path, true);
         }
     }
-    (fp32_path.to_path_buf(), false)
+    (model_path.to_path_buf(), false)
 }
 
 /// Создаёт ONNX Runtime Session с DirectML (FP16/FP32) или многопоточным CPU.
@@ -154,7 +167,7 @@ pub fn build_ort_session(
                         err
                     ),
                 );
-                if is_fp16 {
+                if is_fp16 && chosen_path != fp32_model_path {
                     let retry_fp32 = (|| -> ort::Result<Session> {
                         let dml = DirectMLExecutionProvider::default()
                             .with_device_id(device_id)

@@ -683,7 +683,8 @@ impl SharedRvcRuntime {
             // чтобы оставлять свободные ядра для CS2 и системного audiodg.exe
             (cfg.cpu_threads / 2).clamp(2, 4)
         } else {
-            cfg.cpu_threads.clamp(1, 12)
+            // На коротких окнах (200-240 мс) >6 потоков вызывают конкуренцию и спайки CPU
+            cfg.cpu_threads.clamp(1, 6)
         };
 
         let (_, _, _, _, _, window_ms) = compute_window_params(&cfg);
