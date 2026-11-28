@@ -25,20 +25,76 @@ use vc_core::{ConfigStore, VoiceEngine};
 use crate::app::VoiceChangeApp;
 use crate::icons::app_window_icon;
 
-fn detect_root_dir() -> PathBuf {
-    if let Ok(cwd) = std::env::current_dir() {
-        if cwd.join("config").exists() || cwd.join("models").exists() {
-            return cwd;
+fn is_dir_writable(dir: &std::path::Path) -> bool {
+    let probe = dir.join(format!(".vc_write_probe_{}", std::process::id()));
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+    {
+        Ok(_) => {
+            let _ = std::fs::remove_file(&probe);
+            true
         }
+        Err(_) => false,
     }
-    if let Ok(exe) = std::env::current_exe() {
-        for ancestor in exe.ancestors().skip(1) {
-            if ancestor.join("config").exists() || ancestor.join("models").exists() {
+}
+
+fn seed_bundled_assets(exe_dir: &std::path::Path, data_dir: &std::path::Path) {
+    if exe_dir == data_dir {
+        return;
+    }
+    let src_cat = exe_dir.join("catalog").join("voices_catalog.json");
+    let dst_cat = data_dir.join("catalog").join("voices_catalog.json");
+    if src_cat.is_file() && !dst_cat.is_file() {
+        if let Some(parent) = dst_cat.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::copy(&src_cat, &dst_cat);
+    }
+}
+
+/// Определяет рабочий каталог данных приложения строго от расположения `.exe` (без опоры на CWD):
+/// 1. В debug-сборке — корень репозитория (по `Cargo.toml`).
+/// 2. При наличии `portable.txt` или существующей `config/` рядом с `.exe` (если папка доступна на запись) — папка `.exe`.
+/// 3. В остальных случаях (включая установку в `Program Files`) — `%LOCALAPPDATA%\VoIceChange`.
+fn detect_root_dir() -> PathBuf {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()));
+
+    if let Some(ref dir) = exe_dir {
+        #[cfg(debug_assertions)]
+        for ancestor in dir.ancestors() {
+            if ancestor.join("Cargo.toml").is_file()
+                && (ancestor.join("config").exists() || ancestor.join("crates").is_dir())
+            {
                 return ancestor.to_path_buf();
             }
         }
+
+        let want_portable = dir.join("portable.txt").is_file() || dir.join("config").is_dir();
+        if want_portable && is_dir_writable(dir) {
+            return dir.clone();
+        }
     }
-    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+
+    let data_dir = if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
+        PathBuf::from(local_app_data).join("VoIceChange")
+    } else if let Some(home) = std::env::var_os("HOME") {
+        PathBuf::from(home)
+            .join(".local")
+            .join("share")
+            .join("VoIceChange")
+    } else {
+        exe_dir.clone().unwrap_or_else(|| PathBuf::from("."))
+    };
+
+    let _ = std::fs::create_dir_all(&data_dir);
+    if let Some(ref dir) = exe_dir {
+        seed_bundled_assets(dir, &data_dir);
+    }
+    data_dir
 }
 
 fn arg_value(args: &[String], flag: &str) -> Option<String> {
