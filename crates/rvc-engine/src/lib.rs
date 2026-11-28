@@ -10,3 +10,4 @@ pub use pipeline::{
 };
 pub use session::FastNormalRng;
 pub use vcidx::VcIndex;
+pub use pipeline::compute_window_params;

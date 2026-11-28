@@ -4,7 +4,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use rvc_engine::audio::{resample_mono, SolaStitcher};
-use rvc_engine::{FastNormalRng, SharedRvcRuntime, VoiceModelAsset};
+use rvc_engine::{compute_window_params, FastNormalRng, SharedRvcRuntime, VoiceModelAsset};
 use vc_core::{ConfigStore, VoiceEngineConfig};
 
 fn main() {
@@ -181,12 +181,8 @@ fn run() -> Result<(), String> {
             out_path.display()
         );
 
-        let block_ms = rvc_cfg.block_ms.clamp(80, 600);
-        let extra_ms = rvc_cfg.extra_context_ms.clamp(80, 1200);
-        let right_pad_ms = rvc_cfg.right_pad_ms.clamp(0, 120);
-        let fade_ms = rvc_cfg.sola_fade_ms.clamp(10, 40);
-        let search_ms = rvc_cfg.sola_search_ms.clamp(5, 20);
-        let window_ms = (extra_ms + block_ms + fade_ms + search_ms + right_pad_ms).div_ceil(20) * 20;
+        let (block_ms, _extra_ms, right_pad_ms, fade_ms, search_ms, window_ms) =
+            compute_window_params(&rvc_cfg);
 
         let audio_16k = resample_mono(&samples, sr, 16_000);
         let out_sr = voice.model_sample_rate;
@@ -217,13 +213,8 @@ fn run() -> Result<(), String> {
         return Ok(());
     }
 
-    let block_ms = rvc_cfg.block_ms.clamp(80, 600);
-    let raw_window_ms = rvc_cfg.extra_context_ms
-        + block_ms
-        + rvc_cfg.sola_fade_ms
-        + rvc_cfg.sola_search_ms
-        + rvc_cfg.right_pad_ms;
-    let window_ms = raw_window_ms.div_ceil(20) * 20;
+    let (block_ms, _extra_ms, _right_pad_ms, _fade_ms, _search_ms, window_ms) =
+        compute_window_params(&rvc_cfg);
     let n_16k = (window_ms as usize) * 16;
 
     let test_audio: Vec<f32> = (0..n_16k)

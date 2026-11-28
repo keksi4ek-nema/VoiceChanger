@@ -212,8 +212,8 @@ struct VoiceMetaJson {
 
 /// Вычисляет единую длину скользящего окна (кратную 20 мс) для прогрева и стриминга.
 pub fn compute_window_params(cfg: &RvcGlobalConfig) -> (u32, u32, u32, u32, u32, u32) {
-    let block_ms = cfg.block_ms.clamp(80, 600);
-    let extra_ms = cfg.extra_context_ms.clamp(120, 600);
+    let block_ms = cfg.block_ms.clamp(60, 600);
+    let extra_ms = cfg.extra_context_ms.clamp(80, 600);
     let right_pad_ms = cfg.right_pad_ms.max(20).clamp(16, 80);
     let sola_fade_ms = cfg.sola_fade_ms.max(20).clamp(16, 40);
     let sola_search_ms = cfg.sola_search_ms.max(16).clamp(12, 24);
