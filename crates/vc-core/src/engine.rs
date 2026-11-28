@@ -26,6 +26,125 @@ extern "system" {
 extern "system" {
     fn GetCurrentThread() -> isize;
     fn SetThreadPriority(hThread: isize, nPriority: i32) -> i32;
+    fn GetCurrentProcess() -> isize;
+    fn SetProcessInformation(
+        h_process: isize,
+        process_information_class: u32,
+        process_information: *const std::ffi::c_void,
+        process_information_size: u32,
+    ) -> i32;
+}
+
+#[cfg(windows)]
+#[link(name = "avrt")]
+extern "system" {
+    fn AvSetMmThreadCharacteristicsW(task_name: *const u16, task_index: *mut u32) -> isize;
+    fn AvSetMmThreadPriority(avrt_handle: isize, priority: i32) -> i32;
+    fn AvRevertMmThreadCharacteristics(avrt_handle: isize) -> i32;
+}
+
+#[cfg(windows)]
+#[repr(C)]
+struct ProcessPowerThrottlingState {
+    version: u32,
+    control_mask: u32,
+    state_mask: u32,
+}
+
+/// Отключает фоновое энергосбережение EcoQoS и сброс разрешения таймеров при сворачивании в трей (Win10/11).
+#[cfg(windows)]
+fn disable_background_power_throttling() {
+    const PROCESS_POWER_THROTTLING: u32 = 4;
+    const PROCESS_POWER_THROTTLING_CURRENT_VERSION: u32 = 1;
+    const PROCESS_POWER_THROTTLING_EXECUTION_SPEED: u32 = 0x1;
+    const PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION: u32 = 0x4;
+
+    let proc_handle = unsafe { GetCurrentProcess() };
+    let size = std::mem::size_of::<ProcessPowerThrottlingState>() as u32;
+
+    // 1. Запрещаем перевод процесса в EcoQoS (Win10 1709+ / Win11)
+    let eco = ProcessPowerThrottlingState {
+        version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        control_mask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+        state_mask: 0,
+    };
+    unsafe {
+        let _ = SetProcessInformation(
+            proc_handle,
+            PROCESS_POWER_THROTTLING,
+            (&eco as *const ProcessPowerThrottlingState).cast(),
+            size,
+        );
+    }
+
+    // 2. Запрещаем Win11 игнорировать таймеры 1 мс при свёрнутом/скрытом окне
+    let timer = ProcessPowerThrottlingState {
+        version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        control_mask: PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+        state_mask: 0,
+    };
+    unsafe {
+        let _ = SetProcessInformation(
+            proc_handle,
+            PROCESS_POWER_THROTTLING,
+            (&timer as *const ProcessPowerThrottlingState).cast(),
+            size,
+        );
+    }
+}
+
+/// RAII-регистрация аудиопотока в системном планировщике MMCSS (`Pro Audio`).
+struct MmcssGuard {
+    #[cfg(windows)]
+    handle: isize,
+}
+
+impl MmcssGuard {
+    fn acquire() -> Self {
+        #[cfg(windows)]
+        {
+            const AVRT_PRIORITY_HIGH: i32 = 1;
+            let task_name: Vec<u16> = "Pro Audio\0".encode_utf16().collect();
+            let mut task_index: u32 = 0;
+            let handle =
+                unsafe { AvSetMmThreadCharacteristicsW(task_name.as_ptr(), &mut task_index) };
+            if handle != 0 {
+                unsafe {
+                    let _ = AvSetMmThreadPriority(handle, AVRT_PRIORITY_HIGH);
+                }
+                crate::diag::log_info(
+                    "wasapi",
+                    format!("Аудиопоток зарегистрирован в MMCSS (Pro Audio, task={task_index})."),
+                );
+                return Self { handle };
+            }
+            // Резерв, если системная служба MMCSS отключена
+            unsafe {
+                SetThreadPriority(GetCurrentThread(), 2);
+            }
+            crate::diag::log_warn(
+                "wasapi",
+                "MMCSS (Pro Audio) недоступен — используется THREAD_PRIORITY_HIGHEST.",
+            );
+            Self { handle: 0 }
+        }
+        #[cfg(not(windows))]
+        {
+            Self {}
+        }
+    }
+}
+
+impl Drop for MmcssGuard {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        if self.handle != 0 {
+            unsafe {
+                let _ = AvRevertMmThreadCharacteristics(self.handle);
+            }
+            self.handle = 0;
+        }
+    }
 }
 
 /// RAII-обёртка над системным таймером Windows 1 мс (вместо стандартных 15.625 мс).
@@ -243,10 +362,8 @@ impl VoiceEngine {
             .spawn(move || {
                 let _timer_guard = HighResTimerGuard::acquire();
                 #[cfg(windows)]
-                unsafe {
-                    // THREAD_PRIORITY_HIGHEST (2): защищает 10-мс аудиопоток от вытеснения CS2/играми
-                    SetThreadPriority(GetCurrentThread(), 2);
-                }
+                disable_background_power_throttling();
+                let _mmcss_guard = MmcssGuard::acquire();
 
                 let mut pool = initial_pool;
                 let mut gate_enabled = noise_gate_cfg.enabled;
@@ -430,6 +547,7 @@ impl VoiceEngine {
                                 ren_stream = None;
                                 match (WasapiCapture::open(mid), WasapiRender::open(cid)) {
                                     (Ok(c), Ok(r)) => {
+                                        let event_mode = c.is_event_driven();
                                         cap_stream = Some(c);
                                         ren_stream = Some(r);
                                         need_reopen = false;
@@ -441,7 +559,14 @@ impl VoiceEngine {
                                         meters_worker.clear_error();
                                         crate::diag::log_info(
                                             "wasapi",
-                                            "Прямой WASAPI-поток запущен (Физический микрофон -> CABLE Input, 48 кГц).",
+                                            format!(
+                                                "Прямой WASAPI-поток запущен ({}, Физический микрофон -> CABLE Input, 48 кГц).",
+                                                if event_mode {
+                                                    "Event-Driven"
+                                                } else {
+                                                    "Polling fallback"
+                                                }
+                                            ),
                                         );
                                     }
                                     (Err(e), _) => {
@@ -553,7 +678,7 @@ impl VoiceEngine {
                                             false,
                                         );
                                     }
-                                    thread::sleep(Duration::from_millis(1));
+                                    cap.wait_for_data(12);
                                 }
                                 Err(hr) => {
                                     glitches = glitches.saturating_add(1);
