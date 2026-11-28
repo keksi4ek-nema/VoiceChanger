@@ -243,12 +243,17 @@ impl EngineLoader {
                                 } else {
                                     None
                                 };
+                                let slot_err = snap
+                                    .slots
+                                    .get(slot_number.saturating_sub(1))
+                                    .and_then(|s| s.load_error.clone())
+                                    .map(|e| format!("Голос недоступен: {}", e));
                                 EngineLoadResult {
                                     snap: Ok(snap),
                                     activated_slot,
                                     show_hud,
                                     notice_ok,
-                                    notice_err: None,
+                                    notice_err: slot_err,
                                 }
                             }
                             Err(err) => EngineLoadResult {
@@ -1095,6 +1100,15 @@ impl VoiceChangeApp {
             );
             return;
         }
+        if let Some(err) = self
+            .snapshot
+            .slots
+            .get(slot_number.saturating_sub(1))
+            .and_then(|s| s.load_error.clone())
+        {
+            self.notify(format!("Слот недоступен: {}", err), STATUS_ERR);
+            return;
+        }
         if let Some(slot) = self.engine.select_slot(slot_number) {
             if slot > 1 {
                 self.last_voice_slot = slot;
@@ -1474,7 +1488,9 @@ impl VoiceChangeApp {
                     } else {
                         self.sync_tray(false, None);
                     }
-                    if let Some((msg, col)) = res.notice_ok {
+                    if let Some(err_msg) = res.notice_err {
+                        self.notify(err_msg, STATUS_ERR);
+                    } else if let Some((msg, col)) = res.notice_ok {
                         self.notify(msg, col);
                     }
                 }
@@ -2647,6 +2663,8 @@ impl VoiceChangeApp {
                 ui.spacing_mut().item_spacing.x = gap;
                 for slot in row {
                     let is_sel = slot.slot_number == active_slot;
+                    let load_err = slot.load_error.as_deref();
+                    let is_failed = load_err.is_some();
                     let profile = slot
                         .voice_id
                         .as_deref()
@@ -2657,7 +2675,9 @@ impl VoiceChangeApp {
                     } else {
                         slot.name.clone()
                     };
-                    let subtitle = if slot.is_original {
+                    let subtitle = if is_failed {
+                        "Недоступен (ошибка модели)"
+                    } else if slot.is_original {
                         "Без изменений"
                     } else if matches!(
                         profile.map(|p| &p.engine),
@@ -2667,8 +2687,16 @@ impl VoiceChangeApp {
                     } else {
                         "Встроенный эффект"
                     };
+                    let status_line = if is_sel && !is_failed {
+                        "Сейчас активен"
+                    } else {
+                        subtitle
+                    };
 
-                    let resp = accent_card_frame(ACCENT, is_sel)
+                    let mut resp = accent_card_frame(
+                        if is_failed { STATUS_ERR } else { ACCENT },
+                        is_sel || is_failed,
+                    )
                         .show(ui, |ui| {
                             ui.vertical(|ui| {
                                 ui.set_width(card_inner);
@@ -2678,7 +2706,7 @@ impl VoiceChangeApp {
                                         ui,
                                         slot.icon_path.as_deref(),
                                         fallback,
-                                        is_sel,
+                                        is_sel && !is_failed,
                                         52.0,
                                     );
                                     ui.add_space(6.0);
@@ -2696,13 +2724,15 @@ impl VoiceChangeApp {
                                         );
                                         ui.add(
                                             egui::Label::new(
-                                                egui::RichText::new(if is_sel {
-                                                    "Сейчас активен"
-                                                } else {
-                                                    subtitle
-                                                })
-                                                .size(13.0)
-                                                .color(if is_sel { ACCENT } else { TEXT_MUTED }),
+                                                egui::RichText::new(status_line)
+                                                    .size(13.0)
+                                                    .color(if is_failed {
+                                                        STATUS_ERR
+                                                    } else if is_sel {
+                                                        ACCENT
+                                                    } else {
+                                                        TEXT_MUTED
+                                                    }),
                                             )
                                             .truncate(),
                                         );
@@ -2712,6 +2742,9 @@ impl VoiceChangeApp {
                         })
                         .response
                         .interact(Sense::click());
+                    if let Some(err) = load_err {
+                        resp = resp.on_hover_text(err);
+                    }
 
                     if resp.clicked() {
                         click_slot = Some(slot.slot_number);
@@ -3069,6 +3102,12 @@ impl VoiceChangeApp {
                     for slot_idx in row_start..(row_start + cols).min(4) {
                         let slot_num = slot_idx + 2;
                         let is_active_now = active_slot == slot_num;
+                        let slot_load_err = self
+                            .snapshot
+                            .slots
+                            .get(slot_idx + 1)
+                            .and_then(|s| s.load_error.clone());
+                        let is_failed = slot_load_err.is_some();
                         let assigned_id = active_tpl.slots[slot_idx].clone();
                         let profile = assigned_id
                             .as_deref()
@@ -3087,7 +3126,7 @@ impl VoiceChangeApp {
                                 BG_CARD_ELEVATED
                             })
                             .stroke(Stroke::new(
-                                if is_active_now || dragging_now {
+                                if is_active_now || is_failed || dragging_now {
                                     1.6_f32
                                 } else {
                                     1.0_f32
@@ -3096,6 +3135,8 @@ impl VoiceChangeApp {
                                     TEXT_MUTED
                                 } else if dragging_now {
                                     Color32::from_rgba_unmultiplied(56, 189, 248, 175)
+                                } else if is_failed {
+                                    STATUS_ERR
                                 } else if is_active_now {
                                     ACCENT
                                 } else {
@@ -3138,13 +3179,17 @@ impl VoiceChangeApp {
                                             );
                                             ui.add(
                                                 egui::Label::new(
-                                                    egui::RichText::new(if is_active_now {
+                                                    egui::RichText::new(if is_failed {
+                                                        "Недоступен"
+                                                    } else if is_active_now {
                                                         "Активен"
                                                     } else {
                                                         "Зажмите для переноса"
                                                     })
                                                     .size(12.0)
-                                                    .color(if is_active_now {
+                                                    .color(if is_failed {
+                                                        STATUS_ERR
+                                                    } else if is_active_now {
                                                         ACCENT
                                                     } else {
                                                         TEXT_MUTED
@@ -3220,6 +3265,11 @@ impl VoiceChangeApp {
                                 ui.id().with(("pool_slot_drag", slot_idx)),
                                 Sense::click_and_drag(),
                             );
+                            let drag_resp = if let Some(ref err) = slot_load_err {
+                                drag_resp.on_hover_text(err)
+                            } else {
+                                drag_resp
+                            };
                             if drag_resp.hovered() && !dragging_now {
                                 ctx.set_cursor_icon(CursorIcon::Grab);
                             }

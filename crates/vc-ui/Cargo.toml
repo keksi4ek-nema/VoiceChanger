@@ -2,6 +2,7 @@
 name = "vc-ui"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 
 [dependencies]
 vc-core = { path = "../vc-core" }

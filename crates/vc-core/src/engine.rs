@@ -557,18 +557,21 @@ impl VoiceEngine {
                                 }
                                 Err(hr) => {
                                     glitches = glitches.saturating_add(1);
-                                    crate::diag::log_warn(
-                                        "wasapi",
-                                        format!(
-                                            "Потеряна связь с микрофоном: {} (0x{:08X}) — переподключение...",
-                                            crate::wasapi::explain_wasapi_hr(hr),
-                                            hr as u32
-                                        ),
+                                    meters_worker.glitches.store(glitches, Ordering::Relaxed);
+                                    let msg = format!(
+                                        "Потеряна связь с микрофоном: {} (0x{:08X}) — переподключение...",
+                                        crate::wasapi::explain_wasapi_hr(hr),
+                                        hr as u32
                                     );
+                                    meters_worker.set_error(msg.clone());
+                                    crate::diag::log_warn("wasapi", msg);
                                     need_reopen = true;
                                     meters_worker.wasapi_connected.store(false, Ordering::Relaxed);
-                                    thread::sleep(Duration::from_millis(20));
                                 }
+                            }
+                            if need_reopen {
+                                cap_stream = None;
+                                ren_stream = None;
                             }
                         } else {
                             let _ = (&mut buf, &mut smooth_in_db, &mut smooth_out_db, &mut last_audio_at);

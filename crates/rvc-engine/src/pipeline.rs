@@ -288,10 +288,7 @@ impl VoiceModelAsset {
             rvc_cfg.cpu_threads,
         )?;
 
-        let meta_path = onnx_full.with_extension("meta.json");
-        let meta: Option<VoiceMetaJson> = fs::read_to_string(&meta_path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok());
+        let meta = load_voice_meta(&onnx_full);
 
         let resolved_version = meta
             .as_ref()
@@ -317,7 +314,7 @@ impl VoiceModelAsset {
         let external_har = meta
             .as_ref()
             .and_then(|m| m.external_har)
-            .unwrap_or(false);
+            .unwrap_or_else(|| session.inputs.iter().any(|i| i.name == "har"));
 
         let (_, _, _, _, _, window_ms) = compute_window_params(rvc_cfg);
         let warmup_frames = ((window_ms as usize) / 10).max(20);
@@ -423,10 +420,7 @@ impl VoiceModelAsset {
                 rvc_cfg.cpu_threads,
             )?;
 
-            let meta_path = onnx_full.with_extension("meta.json");
-            let meta: Option<VoiceMetaJson> = fs::read_to_string(&meta_path)
-                .ok()
-                .and_then(|s| serde_json::from_str(&s).ok());
+            let meta = load_voice_meta(&onnx_full);
 
             let resolved_version = meta
                 .as_ref()
@@ -452,7 +446,7 @@ impl VoiceModelAsset {
             let external_har = meta
                 .as_ref()
                 .and_then(|m| m.external_har)
-                .unwrap_or(false);
+                .unwrap_or_else(|| session.inputs.iter().any(|i| i.name == "har"));
 
             let (_, _, _, _, _, window_ms) = compute_window_params(rvc_cfg);
             let warmup_frames = ((window_ms as usize) / 10).max(20);
@@ -997,7 +991,7 @@ impl SharedRvcRuntime {
         ))
         .map_err(|e| e.to_string())?;
 
-        let audio_out = {
+        let mut audio_out = {
             let mut guard = voice.session.lock().unwrap_or_else(|e| e.into_inner());
             let outputs = if voice.has_f0 {
                 let pitch_t = Tensor::from_array((vec![1i64, target_frames as i64], feats.pitch))
@@ -1064,6 +1058,25 @@ impl SharedRvcRuntime {
                 .map_err(|e| format!("RVC generator extract error: {}", e))?;
             data.to_vec()
         };
+
+        let mut non_finite = 0usize;
+        for s in &mut audio_out {
+            if !s.is_finite() {
+                *s = 0.0;
+                non_finite += 1;
+            } else {
+                *s = s.clamp(-1.0, 1.0);
+            }
+        }
+        if non_finite > 0 {
+            vc_core::log_warn(
+                "rvc-engine",
+                format!(
+                    "Генератор вернул {} NaN/Inf сэмплов (заменены тишиной; при повторении отключите FP16).",
+                    non_finite
+                ),
+            );
+        }
 
         Ok((audio_out, t_gen.elapsed().as_secs_f32() * 1000.0))
     }
@@ -1472,12 +1485,43 @@ impl RvcVoiceProcessor {
                                     }
                                 }
                                 Err(err) => {
-                                    vc_core::log_error(
-                                        "rvc-engine",
-                                        format!("Ошибка генератора ({})", voice_s2.name),
-                                        Some(err.clone()),
-                                    );
-                                    eprintln!("[rvc-s2] Ошибка генератора '{}': {}", voice_s2.name, err);
+                                    thread_local! {
+                                        static LAST_ERR: std::cell::RefCell<Option<(String, Instant, u32)>> =
+                                            const { std::cell::RefCell::new(None) };
+                                    }
+                                    let should_log = LAST_ERR.with(|cell| {
+                                        let mut guard = cell.borrow_mut();
+                                        let now = Instant::now();
+                                        match guard.as_mut() {
+                                            Some((prev, at, suppressed)) if *prev == err => {
+                                                if at.elapsed() >= std::time::Duration::from_secs(5) {
+                                                    let n = *suppressed;
+                                                    *at = now;
+                                                    *suppressed = 0;
+                                                    Some(n)
+                                                } else {
+                                                    *suppressed = suppressed.saturating_add(1);
+                                                    None
+                                                }
+                                            }
+                                            _ => {
+                                                *guard = Some((err.clone(), now, 0));
+                                                Some(0)
+                                            }
+                                        }
+                                    });
+                                    if let Some(suppressed) = should_log {
+                                        let detail = if suppressed > 0 {
+                                            format!("{} (повторено ещё {} раз)", err, suppressed)
+                                        } else {
+                                            err.clone()
+                                        };
+                                        vc_core::log_error(
+                                            "rvc-engine",
+                                            format!("Ошибка генератора ({})", voice_s2.name),
+                                            Some(detail),
+                                        );
+                                    }
                                     let fallback = sola.stitch_silence();
                                     if jgen == gen_s2.load(Ordering::Acquire) {
                                         let _ = res_tx.send(InferenceResult {
@@ -2265,36 +2309,82 @@ impl ProcessorFactory for RvcProcessorFactory {
             VoiceEngineConfig::BuiltinDsp { .. } => self.fallback.build(profile),
             VoiceEngineConfig::RvcOnnx { .. } => {
                 let Some(ref rt) = self.runtime else {
-                    eprintln!(
-                        "[rvc-engine] Базовые модели не загружены — для '{}' используется заглушка.",
-                        profile.name
+                    let reason = "Не установлены базовые модели RVC (ContentVec / RMVPE). Установите движок во вкладке «Дополнения».";
+                    vc_core::log_warn(
+                        "rvc-engine",
+                        format!("Голос '{}' недоступен (fail-closed тишина): {}", profile.name, reason),
                     );
-                    return self.fallback.build(profile);
+                    return self.fallback.unavailable(reason);
                 };
 
                 match VoiceModelAsset::load_with_cache(&self.root_dir, profile, &self.rvc_cfg, &self.gen_cache, &self.idx_cache) {
                     Ok(asset) => {
                         if !rt.has_encoder(asset.phone_dim) {
-                            eprintln!(
-                                "[rvc-engine] Отсутствует ContentVec энкодер ({}-dim) для '{}' — используется заглушка.",
-                                asset.phone_dim, profile.name
+                            let reason = format!(
+                                "Отсутствует базовый энкодер ContentVec ({}-dim). Установите движок во вкладке «Дополнения».",
+                                asset.phone_dim
                             );
-                            return self.fallback.build(profile);
+                            vc_core::log_warn(
+                                "rvc-engine",
+                                format!("Голос '{}' недоступен (fail-closed тишина): {}", profile.name, reason),
+                            );
+                            return self.fallback.unavailable(reason);
                         }
                         Box::new(RvcVoiceProcessor::new(Arc::clone(rt), Arc::new(asset)))
                     }
                     Err(err) => {
-                        vc_core::log_error("rvc-engine", format!("Не удалось загрузить модель голоса '{}'", profile.name), Some(err.clone()));
-                        eprintln!(
-                            "[rvc-engine] Не удалось загрузить голос '{}': {} — используется заглушка.",
-                            profile.name, err
+                        vc_core::log_error(
+                            "rvc-engine",
+                            format!("Не удалось загрузить модель голоса '{}'", profile.name),
+                            Some(err.clone()),
                         );
-                        self.fallback.build(profile)
+                        self.fallback.unavailable(format!("Ошибка загрузки модели: {}", err))
                     }
                 }
             }
         }
     }
+}
+
+/// Ищет `.meta.json` рядом с моделью с учётом суффикса `.fp16.onnx`
+/// (`jirinovsky.fp16.onnx` -> `jirinovsky.meta.json`).
+fn load_voice_meta(onnx_full: &Path) -> Option<VoiceMetaJson> {
+    let mut candidates = vec![onnx_full.with_extension("meta.json")];
+    if let Some(fname) = onnx_full.file_name().and_then(|n| n.to_str()) {
+        if let Some(stem) = fname.strip_suffix(".fp16.onnx") {
+            if let Some(parent) = onnx_full.parent() {
+                candidates.push(parent.join(format!("{stem}.meta.json")));
+            }
+        }
+    }
+    for cand in candidates {
+        if let Ok(text) = fs::read_to_string(&cand) {
+            if let Ok(meta) = serde_json::from_str::<VoiceMetaJson>(&text) {
+                return Some(meta);
+            }
+        }
+    }
+    if let Some(parent) = onnx_full.parent() {
+        if let Ok(entries) = fs::read_dir(parent) {
+            let mut metas: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.ends_with(".meta.json"))
+                })
+                .collect();
+            if metas.len() == 1 {
+                if let Ok(text) = fs::read_to_string(metas.remove(0)) {
+                    if let Ok(meta) = serde_json::from_str::<VoiceMetaJson>(&text) {
+                        return Some(meta);
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 fn resolve_path(root: &Path, raw: &str) -> PathBuf {

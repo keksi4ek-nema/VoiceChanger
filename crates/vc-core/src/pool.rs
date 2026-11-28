@@ -16,12 +16,21 @@ pub struct SlotInfo {
     pub name: String,
     pub icon_path: Option<String>,
     pub backend: &'static str,
+    /// Причина недоступности слота (если `Some`, слот в режиме fail-closed и выдаёт тишину).
+    pub load_error: Option<String>,
 }
 
 /// Предзагруженный в память слот 2..5.
 pub struct LoadedSlot {
     pub profile: VoiceProfile,
     pub processor: Box<dyn VoiceProcessor>,
+}
+
+impl LoadedSlot {
+    #[inline]
+    pub fn is_available(&self) -> bool {
+        self.processor.load_error().is_none()
+    }
 }
 
 /// Собирает один слот: загружает нейросеть / создаёт DSP-процессор. Операция может быть долгой —
@@ -181,6 +190,9 @@ impl ActivePoolRuntime {
         for offset in 0..4 {
             let candidate = (start + offset) % 4;
             if let Some(slot) = self.mod_slots[candidate].as_mut() {
+                if !slot.is_available() {
+                    continue;
+                }
                 slot.processor.reset();
                 self.active_index = candidate + 1;
                 return self.active_slot_number();
@@ -205,6 +217,9 @@ impl ActivePoolRuntime {
         }
         if (2..=ACTIVE_POOL_SIZE).contains(&slot_number) {
             if let Some(slot) = self.mod_slots[slot_number - 2].as_mut() {
+                if !slot.is_available() {
+                    return None;
+                }
                 slot.processor.reset();
                 self.active_index = slot_number - 1;
                 return Some(slot_number);
@@ -248,6 +263,7 @@ impl ActivePoolRuntime {
             name: "Оригинал (Bypass)".to_string(),
             icon_path: None,
             backend: "bypass",
+            load_error: None,
         });
 
         for (i, slot) in self.mod_slots.iter().enumerate() {
@@ -259,6 +275,7 @@ impl ActivePoolRuntime {
                     name: loaded.profile.name.clone(),
                     icon_path: loaded.profile.icon_path.clone(),
                     backend: loaded.processor.backend_label(),
+                    load_error: loaded.processor.load_error().map(str::to_string),
                 }),
                 None => out.push(SlotInfo {
                     slot_number: i + 2,
@@ -267,9 +284,87 @@ impl ActivePoolRuntime {
                     name: "(Пустой слот)".to_string(),
                     icon_path: None,
                     backend: "none",
+                    load_error: None,
                 }),
             }
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{BuiltinDspKind, VoiceEngineConfig};
+    use crate::processor::DefaultProcessorFactory;
+
+    fn sample_rvc_profile(id: &str) -> VoiceProfile {
+        VoiceProfile {
+            id: id.to_string(),
+            name: "Broken RVC".to_string(),
+            icon_path: None,
+            gain_db: 0.0,
+            engine: VoiceEngineConfig::RvcOnnx {
+                model_path: "models/voices/missing/model.onnx".to_string(),
+                index_path: None,
+                index_rate: 0.5,
+                pitch_semitones: 0,
+                protect: 0.35,
+                sample_rate: 48_000,
+                version: "v2".to_string(),
+                has_f0: true,
+            },
+        }
+    }
+
+    fn sample_dsp_profile(id: &str) -> VoiceProfile {
+        VoiceProfile {
+            id: id.to_string(),
+            name: "Robot".to_string(),
+            icon_path: None,
+            gain_db: 0.0,
+            engine: VoiceEngineConfig::BuiltinDsp {
+                effect: BuiltinDspKind::Robot,
+            },
+        }
+    }
+
+    #[test]
+    fn test_failed_rvc_placeholder_outputs_silence() {
+        let factory = DefaultProcessorFactory;
+        let mut proc = factory.build(&sample_rvc_profile("broken"));
+        assert!(proc.load_error().is_some());
+        let mut buf: Vec<f32> = (0..480).map(|i| (i as f32 * 0.1).sin()).collect();
+        proc.process(&mut buf, 48_000, 1);
+        assert!(buf.iter().all(|&s| s == 0.0));
+    }
+
+    #[test]
+    fn test_pool_skips_failed_slots_on_select_and_next() {
+        let factory = DefaultProcessorFactory;
+        let mut voices = HashMap::new();
+        voices.insert("broken".to_string(), sample_rvc_profile("broken"));
+        voices.insert("robot".to_string(), sample_dsp_profile("robot"));
+
+        let tpl = PoolTemplate {
+            id: "t1".to_string(),
+            name: "Test".to_string(),
+            slots: [
+                Some("broken".to_string()),
+                Some("robot".to_string()),
+                None,
+                None,
+            ],
+        };
+        let mut pool = ActivePoolRuntime::from_template(&tpl, &voices, &factory);
+        let info = pool.slots_info();
+        assert!(info[1].load_error.is_some());
+        assert!(info[2].load_error.is_none());
+
+        assert_eq!(pool.select_slot(2), None);
+        assert_eq!(pool.active_slot_number(), 1);
+
+        assert_eq!(pool.trigger_voice_mod_next(), 3);
+        assert_eq!(pool.active_slot_number(), 3);
     }
 }

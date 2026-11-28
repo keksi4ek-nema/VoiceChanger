@@ -7,14 +7,14 @@ use ort::session::Session;
 static ORT_DLL_INIT: OnceLock<Result<PathBuf, String>> = OnceLock::new();
 
 /// Явно находит и фиксирует путь к `onnxruntime.dll` (совместимой с `ort 2.0.0-rc.10`)
-/// рядом с программой или в `libs/ort/`, чтобы Windows не подхватила чужую несовместимую DLL из PATH.
+/// строго в папке приложения (без поиска в CWD и без изменения PATH).
 fn ensure_ort_dylib_env() -> Result<&'static PathBuf, String> {
     let res = ORT_DLL_INIT.get_or_init(|| {
         if let Some(explicit) = std::env::var_os("ORT_DYLIB_PATH") {
             let p = PathBuf::from(explicit);
             if p.is_file() {
                 if let Some(dir) = p.parent() {
-                    prepend_to_path(dir);
+                    register_safe_dll_dir(dir);
                 }
                 vc_core::log_info(
                     "rvc-ort",
@@ -36,20 +36,16 @@ fn ensure_ort_dylib_env() -> Result<&'static PathBuf, String> {
                 candidates.push(dir.join("onnxruntime.dll"));
                 candidates.push(dir.join("libs").join("ort").join("onnxruntime.dll"));
             }
-            // Поддержка dev-запуска из target/debug или target/release (поднимаемся к корню проекта)
+            // В debug/dev-сборках разрешаем поиск libs/ort вверх от target/debug
+            #[cfg(debug_assertions)]
             for anc in exe.ancestors().skip(2).take(3) {
                 candidates.push(anc.join("libs").join("ort").join("onnxruntime.dll"));
             }
         }
-        if let Ok(cwd) = std::env::current_dir() {
-            candidates.push(cwd.join("onnxruntime.dll"));
-            candidates.push(cwd.join("libs").join("ort").join("onnxruntime.dll"));
-            candidates.push(cwd.join("target").join("release").join("onnxruntime.dll"));
-        }
 
         if let Some(dll_path) = candidates.into_iter().find(|p| p.is_file()) {
             if let Some(dir) = dll_path.parent() {
-                prepend_to_path(dir);
+                register_safe_dll_dir(dir);
             }
             std::env::set_var("ORT_DYLIB_PATH", &dll_path);
             vc_core::log_info(
@@ -59,7 +55,7 @@ fn ensure_ort_dylib_env() -> Result<&'static PathBuf, String> {
             return Ok(dll_path);
         }
 
-        let msg = "Не найдена библиотека onnxruntime.dll (требуется версия, совместимая с ort 2.0.0-rc.10).                    Поместите onnxruntime.dll и DirectML.dll рядом с vc-ui.exe или в папку libs/ort/."
+        let msg = "Не найдена библиотека onnxruntime.dll (требуется версия, совместимая с ort 2.0.0-rc.10). Поместите onnxruntime.dll и DirectML.dll рядом с vc-ui.exe."
             .to_string();
         vc_core::log_error("rvc-ort", &msg, None);
         Err(msg)
@@ -71,21 +67,34 @@ fn ensure_ort_dylib_env() -> Result<&'static PathBuf, String> {
     }
 }
 
-fn prepend_to_path(dir: &Path) {
-    let dir_str = dir.display().to_string();
-    let current_path = std::env::var("PATH").unwrap_or_default();
-    let already = current_path
-        .split(';')
-        .any(|part| part.eq_ignore_ascii_case(&dir_str));
-    if !already {
-        let new_path = if current_path.is_empty() {
-            dir_str
-        } else {
-            format!("{};{}", dir_str, current_path)
-        };
-        std::env::set_var("PATH", new_path);
+/// Ограничивает порядок поиска DLL безопасными каталогами (исключает CWD) и регистрирует
+/// каталог с `onnxruntime.dll` / `DirectML.dll` без изменения переменной окружения `PATH`.
+#[cfg(windows)]
+fn register_safe_dll_dir(dir: &Path) {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+
+    const LOAD_LIBRARY_SEARCH_DEFAULT_DIRS: u32 = 0x0000_1000;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn SetDefaultDllDirectories(directory_flags: u32) -> i32;
+        fn AddDllDirectory(new_directory: *const u16) -> *mut c_void;
+    }
+
+    let wide: Vec<u16> = dir
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        let _ = SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+        let _ = AddDllDirectory(wide.as_ptr());
     }
 }
+
+#[cfg(not(windows))]
+fn register_safe_dll_dir(_dir: &Path) {}
 
 /// Подбирает `.fp16.onnx` рядом с FP32-файлом, если включён DirectML + FP16.
 pub fn resolve_model_precision_path(fp32_path: &Path, prefer_fp16: bool) -> (PathBuf, bool) {
