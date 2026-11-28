@@ -1173,6 +1173,8 @@ struct Stage1Job {
     generation: u64,
     /// Сырой моно-блок в частоте потока (48 кГц): ресемплинг и ФВЧ вынесены с аудиопотока в worker_s1!
     block_mono: Vec<f32>,
+    /// Предшествующий живой контекст микрофона (48 кГц) при тёплом переключении голоса (L8).
+    seed_context_mono: Option<Vec<f32>>,
     stream_sr: u32,
     force_silent: bool,
 }
@@ -1315,6 +1317,16 @@ impl RvcVoiceProcessor {
                         rolling_16k.fill(0.0);
                         speech_hangover_blocks = 0;
                         last_gen = job.generation;
+                        if let Some(seed_mono) = job.seed_context_mono.as_deref() {
+                            if !seed_mono.is_empty() {
+                                let mut seed_16k = resample_mono(seed_mono, job.stream_sr, 16_000);
+                                hpf_16k.process_in_place(&mut seed_16k);
+                                let take = seed_16k.len().min(window_samples_16k);
+                                let dst_start = window_samples_16k - take;
+                                let src_start = seed_16k.len() - take;
+                                rolling_16k[dst_start..].copy_from_slice(&seed_16k[src_start..]);
+                            }
+                        }
                     }
 
                     if job.force_silent {
@@ -1720,6 +1732,7 @@ impl VoiceProcessor for RvcVoiceProcessor {
                 let _ = tx.send(Stage1Job {
                     generation: cur_gen,
                     block_mono: if overloaded { Vec::new() } else { block_mono },
+                    seed_context_mono: None,
                     stream_sr: sr,
                     force_silent: overloaded,
                 });
@@ -1792,6 +1805,49 @@ impl VoiceProcessor for RvcVoiceProcessor {
         // вместо блокирующего Warmup-задания — в ближайшей паузе запас сам сожмётся обратно!
         let extra_cold_ms = if was_long_idle { 140.0 } else { 0.0 };
         self.prefill_jitter_buffer(self.current_sr, extra_cold_ms);
+    }
+
+    fn warm_start(&mut self, recent_mono: &[f32], sample_rate: u32) {
+        let sr = sample_rate.max(8_000);
+        self.current_sr = sr;
+        let was_long_idle = self.last_active_at.elapsed() >= std::time::Duration::from_secs(20);
+        let new_gen = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
+        self.input_stream_accum.clear();
+        self.last_out_sample = 0.0;
+        self.recover_fade_rem = 0;
+        self.clean_voice_blocks = 0;
+        self.underrun_penalty_ms = 0.0;
+        self.last_reset_at = Instant::now();
+        self.last_active_at = Instant::now();
+        while self.res_rx.try_recv().is_ok() {}
+
+        let block_samples = ((sr as usize) * (self.block_ms as usize)) / 1000;
+        let extra_cold_ms = if was_long_idle { 100.0 } else { 0.0 };
+
+        if recent_mono.len() >= block_samples && self.s1_tx.is_some() {
+            // Разделяем историю: предшествующий контекст -> seed_context_mono, последний блок -> сразу в инференс!
+            let split = recent_mono.len() - block_samples;
+            let seed_ctx = recent_mono[..split].to_vec();
+            let first_block = recent_mono[split..].to_vec();
+            if let Some(ref tx) = self.s1_tx {
+                self.pending_s1.fetch_add(1, Ordering::AcqRel);
+                let _ = tx.send(Stage1Job {
+                    generation: new_gen,
+                    block_mono: first_block,
+                    seed_context_mono: if seed_ctx.is_empty() { None } else { Some(seed_ctx) },
+                    stream_sr: sr,
+                    force_silent: false,
+                });
+            }
+            // Первый блок уже в работе — сокращаем тихий preroll на целый block_ms!
+            self.output_fifo.clear();
+            let warm_preroll_ms = self.dynamic_cushion_ms + extra_cold_ms;
+            let preroll = (((sr as f32) * warm_preroll_ms) / 1000.0).round() as usize;
+            self.output_fifo
+                .extend(std::iter::repeat_n(0.0f32, preroll));
+        } else {
+            self.prefill_jitter_buffer(sr, extra_cold_ms);
+        }
     }
 
     fn backend_label(&self) -> &'static str {
