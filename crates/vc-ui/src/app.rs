@@ -6214,9 +6214,9 @@ impl VoiceChangeApp {
                 ui.label("Скорость отклика голоса:");
                 let mut changed_resp = false;
                 for (ms, ctx_ms, label) in [
-                    (140u32, 120u32, "Быстрый для игр (~310 мс)"),
-                    (180u32, 160u32, "Сбалансировано (~380 мс) ★"),
-                    (240u32, 200u32, "Макс. качество (~460 мс)"),
+                    (80u32, 100u32, "Быстрый для игр (~240 мс)"),
+                    (120u32, 120u32, "Сбалансировано (~310 мс) ★"),
+                    (180u32, 160u32, "Макс. качество (~400 мс)"),
                 ] {
                     let sel = self.configs.app.rvc.block_ms == ms && self.configs.app.rvc.use_rmvpe;
                     let btn = egui::Button::new(
@@ -6236,7 +6236,7 @@ impl VoiceChangeApp {
                 }
                 if ui
                     .button("Сбросить к рекомендуемым")
-                    .on_hover_text(if self.configs.app.expert_mode { "Вернуть оптимальные настройки качества и задержки (180 мс, RMVPE, FP16)" } else { "Вернуть оптимальные настройки качества и скорости отклика" })
+                    .on_hover_text(if self.configs.app.expert_mode { "Вернуть оптимальные настройки качества и задержки (120 мс, RMVPE, FP16)" } else { "Вернуть оптимальные настройки качества и скорости отклика" })
                     .clicked()
                 {
                     self.configs.app.rvc = RvcGlobalConfig::default();
@@ -6658,7 +6658,7 @@ impl VoiceChangeApp {
                 .show(ui, |ui| {
                     ui.label("block_ms:");
                     ui.horizontal(|ui| {
-                        for b in [140u32, 180, 200, 240] {
+                        for b in [60u32, 80, 120, 180, 240] {
                             rvc_dirty |= ui
                                 .selectable_value(
                                     &mut self.configs.app.rvc.block_ms,
@@ -6675,7 +6675,7 @@ impl VoiceChangeApp {
                         .add(
                             egui::Slider::new(
                                 &mut self.configs.app.rvc.extra_context_ms,
-                                120..=480,
+                                80..=480,
                             )
                             .suffix(" мс"),
                         )

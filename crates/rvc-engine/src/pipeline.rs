@@ -1198,22 +1198,50 @@ struct InferenceResult {
     e2e_ms: f32,
 }
 
-/// Начальный безопасный запас джиттер-буфера для 2-ступенчатого конвейера `S1(CPU) -> S2(GPU)`:
-/// В установившемся режиме минимум FIFO перед приходом блока = `cushion - E2E`.
-/// Поэтому запас должен быть `max_E2E + 85 мс` — это даёт 0 прерываний даже при всплесках нагрузки CS2.
+/// Запас сверх пикового E2E: масштабируется с `block_ms`, чтобы короткие блоки (60/80 мс)
+/// действительно давали низкую сквозную задержку, а длинные (180+ мс) держали максимальный резерв.
+#[inline]
+fn cushion_headroom_ms(block_ms: u32) -> f32 {
+    ((block_ms as f32) * 0.55).clamp(45.0, 85.0)
+}
+
+#[inline]
+fn min_cushion_ms(block_ms: u32, use_rmvpe: bool) -> f32 {
+    if use_rmvpe {
+        ((block_ms as f32) + 45.0).clamp(115.0, 180.0)
+    } else {
+        ((block_ms as f32) + 30.0).clamp(95.0, 150.0)
+    }
+}
+
+/// Начальный безопасный запас джиттер-буфера для 2-ступенчатого конвейера `S1(CPU) -> S2(GPU)`.
+/// Далее `compute_dynamic_cushion_ms` автоматически подстраивает его под реальный `e2e_peak_ms` железа.
 #[inline]
 fn initial_cushion_ms(block_ms: u32, use_rmvpe: bool) -> f32 {
     if use_rmvpe {
-        (block_ms as f32 + 85.0).clamp(240.0, 320.0)
+        ((block_ms as f32) + 75.0).clamp(155.0, 260.0)
     } else {
-        (block_ms as f32 + 65.0).clamp(190.0, 260.0)
+        ((block_ms as f32) + 55.0).clamp(125.0, 220.0)
     }
+}
+
+#[inline]
+fn compute_dynamic_cushion_ms(
+    block_ms: u32,
+    use_rmvpe: bool,
+    e2e_peak_ms: f32,
+    underrun_penalty_ms: f32,
+) -> f32 {
+    let headroom = cushion_headroom_ms(block_ms);
+    let min_c = min_cushion_ms(block_ms, use_rmvpe);
+    (e2e_peak_ms + headroom + underrun_penalty_ms).clamp(min_c, 380.0)
 }
 
 pub struct RvcVoiceProcessor {
     voice_name: String,
     backend_tag: &'static str,
     block_ms: u32,
+    use_rmvpe: bool,
     dynamic_cushion_ms: f32,
     e2e_peak_ms: f32,
     underrun_penalty_ms: f32,
@@ -1242,7 +1270,8 @@ impl RvcVoiceProcessor {
         let (block_ms, _extra_ms, right_pad_ms, sola_fade_ms, sola_search_ms, window_ms) =
             compute_window_params(&runtime.cfg);
         let window_samples_16k = (window_ms as usize) * 16;
-        let init_cushion = initial_cushion_ms(block_ms, runtime.cfg.use_rmvpe);
+        let use_rmvpe = runtime.cfg.use_rmvpe;
+        let init_cushion = initial_cushion_ms(block_ms, use_rmvpe);
 
         let generation = Arc::new(AtomicU64::new(1));
         let pending_s1 = Arc::new(AtomicUsize::new(0));
@@ -1544,8 +1573,9 @@ impl RvcVoiceProcessor {
             voice_name,
             backend_tag,
             block_ms,
+            use_rmvpe,
             dynamic_cushion_ms: init_cushion,
-            e2e_peak_ms: (init_cushion - 85.0).max(110.0),
+            e2e_peak_ms: (init_cushion - cushion_headroom_ms(block_ms)).max(60.0),
             underrun_penalty_ms: 0.0,
             clean_voice_blocks: 0,
             last_reset_at: Instant::now(),
@@ -1626,8 +1656,12 @@ impl VoiceProcessor for RvcVoiceProcessor {
                     self.underrun_penalty_ms = (self.underrun_penalty_ms - 10.0).max(0.0);
                     self.clean_voice_blocks = 0;
                 }
-                self.dynamic_cushion_ms =
-                    (self.e2e_peak_ms + 85.0 + self.underrun_penalty_ms).clamp(180.0, 380.0);
+                self.dynamic_cushion_ms = compute_dynamic_cushion_ms(
+                    self.block_ms,
+                    self.use_rmvpe,
+                    self.e2e_peak_ms,
+                    self.underrun_penalty_ms,
+                );
             }
 
             let target_fifo = self.preroll_samples(sr);
@@ -1728,8 +1762,12 @@ impl VoiceProcessor for RvcVoiceProcessor {
             if past_grace && past_cooldown {
                 self.last_penalty_bump_at = Instant::now();
                 self.underrun_penalty_ms = (self.underrun_penalty_ms + 20.0).min(100.0);
-                self.dynamic_cushion_ms =
-                    (self.e2e_peak_ms + 85.0 + self.underrun_penalty_ms).clamp(180.0, 380.0);
+                self.dynamic_cushion_ms = compute_dynamic_cushion_ms(
+                    self.block_ms,
+                    self.use_rmvpe,
+                    self.e2e_peak_ms,
+                    self.underrun_penalty_ms,
+                );
             }
         }
 
@@ -2418,5 +2456,37 @@ fn resolve_path(root: &Path, raw: &str) -> PathBuf {
         p.to_path_buf()
     } else {
         root.join(p)
+    }
+}
+
+#[cfg(test)]
+mod cushion_tests {
+    use super::{compute_dynamic_cushion_ms, initial_cushion_ms};
+
+    #[test]
+    fn test_adaptive_cushion_scales_with_block_and_hardware() {
+        // Игровой профиль 80 мс (RMVPE): стартовый FIFO ~235 мс (вместо прежних 320 мс)
+        let init_80 = initial_cushion_ms(80, true);
+        assert!((init_80 - 155.0).abs() < 0.01);
+
+        // Быстрая GPU (E2E = 45 мс) на 80 мс упирается в безопасный минимум 125 мс -> FIFO 205 мс
+        let fast_80 = compute_dynamic_cushion_ms(80, true, 45.0, 0.0);
+        assert!((fast_80 - 125.0).abs() < 0.01);
+
+        // RX 5500 (E2E = 110 мс) на 80 мс -> cushion 155 мс -> FIFO 235 мс
+        let rx_80 = compute_dynamic_cushion_ms(80, true, 110.0, 0.0);
+        assert!((rx_80 - 155.0).abs() < 0.01);
+
+        // Слабый ПК (E2E = 240 мс + штраф 40 мс) автоматически расширяет буфер до 346 мс (< 380 мс)
+        let slow_120 = compute_dynamic_cushion_ms(120, true, 240.0, 40.0);
+        assert!(slow_120 > 340.0 && slow_120 <= 380.0);
+    }
+
+    #[test]
+    fn test_yin_profile_allows_tighter_cushion() {
+        let init_60_yin = initial_cushion_ms(60, false);
+        assert!((init_60_yin - 125.0).abs() < 0.01);
+        let fast_60_yin = compute_dynamic_cushion_ms(60, false, 40.0, 0.0);
+        assert!((fast_60_yin - 95.0).abs() < 0.01);
     }
 }
