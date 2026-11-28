@@ -124,13 +124,20 @@ impl SoftLimiter {
     pub fn process(&self, samples: &mut [f32], gain_db: f32) {
         let gain = db_to_linear(gain_db.clamp(-24.0, 18.0));
         let ceil = self.ceiling;
+        let knee = 0.7 * ceil;
+        let headroom = (ceil - knee).max(1e-5);
         for s in samples.iter_mut() {
-            let v = *s * gain;
-            if v.abs() > ceil {
-                *s = (v / ceil).tanh() * ceil;
-            } else {
-                *s = v;
+            if !s.is_finite() {
+                *s = 0.0;
+                continue;
             }
+            let v = *s * gain;
+            let a = v.abs();
+            *s = if a <= knee {
+                v
+            } else {
+                v.signum() * (knee + headroom * ((a - knee) / headroom).tanh())
+            };
         }
     }
 }
@@ -156,5 +163,36 @@ mod tests {
         let mut loud = vec![0.5f32; 960];
         gate.process(&mut loud, 48_000, 1);
         assert!((loud.last().copied().unwrap() - 0.5).abs() < 0.01);
+    }
+
+    #[test]
+    fn test_soft_limiter_is_continuous_and_bounded() {
+        let ceil = 0.96f32;
+        let limiter = SoftLimiter::new(ceil);
+        let n = 6000usize;
+        let mut buf: Vec<f32> = (0..=n)
+            .map(|i| -3.0 + 6.0 * (i as f32) / (n as f32))
+            .collect();
+        limiter.process(&mut buf, 0.0);
+
+        let mut max_step = 0.0f32;
+        for w in buf.windows(2) {
+            assert!(w[0].is_finite() && w[1].is_finite());
+            assert!(w[0].abs() <= ceil + 1e-6);
+            assert!(w[1] >= w[0] - 1e-6, "Лимитер нарушил монотонность: {} -> {}", w[0], w[1]);
+            max_step = max_step.max((w[1] - w[0]).abs());
+        }
+        assert!(
+            max_step <= 0.002,
+            "Обнаружен скачок на пороге лимитера: max_step={}",
+            max_step
+        );
+
+        let mut bad = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.25];
+        limiter.process(&mut bad, 0.0);
+        assert_eq!(bad[0], 0.0);
+        assert_eq!(bad[1], 0.0);
+        assert_eq!(bad[2], 0.0);
+        assert!((bad[3] - 0.25).abs() < 1e-6);
     }
 }

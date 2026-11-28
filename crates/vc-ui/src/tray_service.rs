@@ -305,6 +305,17 @@ impl TrayServiceHandle {
                             }
                             let _ = ui_tx.send(TrayUiEvent::StateChanged(snap));
                             egui_ctx.request_repaint();
+                        } else if let HotkeyAction::DirectSlot(target) = action {
+                            if hud_enabled
+                                && engine
+                                    .snapshot()
+                                    .slots
+                                    .get(target.saturating_sub(1))
+                                    .and_then(|s| s.load_error.as_ref())
+                                    .is_some()
+                            {
+                                hud.show_notice("Слот недоступен (ошибка модели)".to_string());
+                            }
                         }
                     }
 
@@ -604,16 +615,19 @@ fn build_tray_menu(
         if !slot.is_original && slot.voice_id.is_none() {
             continue;
         }
-        let checked = snap.active_slot == slot.slot_number;
+        let failed = slot.load_error.is_some();
+        let checked = !failed && snap.active_slot == slot.slot_number;
         let label = if slot.is_original {
             "Обычный голос (выкл.)".to_string()
+        } else if failed {
+            format!("{} (недоступен)", slot.name)
         } else {
             slot.name.clone()
         };
         let item = CheckMenuItem::with_id(
             format!("slot:{}", slot.slot_number),
             label,
-            true,
+            !failed,
             checked,
             None,
         );

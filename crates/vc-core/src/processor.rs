@@ -8,6 +8,11 @@ pub trait VoiceProcessor: Send {
     fn process(&mut self, samples: &mut [f32], sample_rate: u32, channels: usize);
     fn reset(&mut self);
     fn backend_label(&self) -> &'static str;
+    /// Причина недоступности процессора (например, ошибка загрузки RVC-модели).
+    /// В этом состоянии процессор обязан работать в режиме fail-closed (выдавать тишину).
+    fn load_error(&self) -> Option<&str> {
+        None
+    }
 }
 
 /// Фабрика процессоров: позволяет подключать сторонние движки (например, rvc-engine)
@@ -17,6 +22,13 @@ pub trait ProcessorFactory: Send + Sync {
 }
 
 pub struct DefaultProcessorFactory;
+
+impl DefaultProcessorFactory {
+    /// Fail-closed процессор при ошибке загрузки RVC-модели: выдаёт тишину и сохраняет причину.
+    pub fn unavailable(&self, reason: impl Into<String>) -> Box<dyn VoiceProcessor> {
+        Box::new(RvcPlaceholderProcessor::with_error(reason))
+    }
+}
 
 impl ProcessorFactory for DefaultProcessorFactory {
     fn build(&self, profile: &VoiceProfile) -> Box<dyn VoiceProcessor> {
@@ -152,29 +164,41 @@ impl VoiceProcessor for BuiltinDspProcessor {
     }
 }
 
-/// Временная заглушка для RVC ONNX до подключения крейта rvc-engine на Этапе 4.
+/// Безопасная fail-closed заглушка для недоступного RVC-слота:
+/// никогда не пропускает оригинальный голос, всегда выдаёт тишину и хранит причину ошибки.
 pub struct RvcPlaceholderProcessor {
-    _model_path: String,
-    _pitch_semitones: i32,
+    error_reason: String,
 }
 
 impl RvcPlaceholderProcessor {
-    pub fn new(model_path: String, pitch_semitones: i32) -> Self {
+    pub fn new(model_path: String, _pitch_semitones: i32) -> Self {
         Self {
-            _model_path: model_path,
-            _pitch_semitones: pitch_semitones,
+            error_reason: format!(
+                "Нейросетевой движок RVC не инициализирован (модель: {})",
+                model_path
+            ),
+        }
+    }
+
+    pub fn with_error(reason: impl Into<String>) -> Self {
+        Self {
+            error_reason: reason.into(),
         }
     }
 }
 
 impl VoiceProcessor for RvcPlaceholderProcessor {
-    fn process(&mut self, _samples: &mut [f32], _sample_rate: u32, _channels: usize) {
-        // Прозрачный проброс до подключения ONNX Runtime (Этап 4).
+    fn process(&mut self, samples: &mut [f32], _sample_rate: u32, _channels: usize) {
+        samples.fill(0.0);
     }
 
     fn reset(&mut self) {}
 
     fn backend_label(&self) -> &'static str {
-        "rvc-placeholder"
+        "rvc-unavailable"
+    }
+
+    fn load_error(&self) -> Option<&str> {
+        Some(&self.error_reason)
     }
 }

@@ -64,6 +64,8 @@ ArchitecturesInstallIn64BitMode=x64compatible
 
 CloseApplications=yes
 
+AppMutex=Local\VoIceChangeManager_SingleInstance
+
 
 
 [Languages]
@@ -128,7 +130,7 @@ Source: "..\..\dist\staging\installer_files\Uninstall.exe"; DestDir: "{app}"; Co
 
 Name: "{group}\VoIceChange Manager"; Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{app}"
 
-Name: "{group}\Удалить VoIceChange"; Filename: "{app}\Uninstall.exe"; WorkingDir: "{app}"; IconFilename: "{app}\assets\icons\uninstall.ico"
+Name: "{group}\Удалить VoIceChange"; Filename: "{app}\Uninstall.exe"; WorkingDir: "{app}"
 
 Name: "{autodesktop}\VoIceChange"; Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{app}"; Tasks: desktopicon
 

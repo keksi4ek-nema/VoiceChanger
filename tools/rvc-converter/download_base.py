@@ -6,6 +6,7 @@
 """
 
 import argparse
+import hashlib
 import inspect
 import time
 import urllib.request
@@ -21,7 +22,16 @@ from transformers import HubertModel
 from onnx_fp16 import convert_onnx_file_to_fp16
 
 RMVPE_ONNX_URL = "https://huggingface.co/lj1995/VoiceConversionWebUI/resolve/main/rmvpe.onnx"
+RMVPE_ONNX_SHA256 = "5370e71ac80af8b4b7c793d27efd51fd8bf962de3a7ede0766dac0befa3660fd"
 CONTENTVEC_HF_REPO = "lengyue233/content-vec-best"
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
 
 
 def find_project_root() -> Path:
@@ -94,7 +104,7 @@ def export_contentvec(base_dir: Path, with_v1: bool = False, force: bool = False
             weights_file = hf_hub_download(repo_id=CONTENTVEC_HF_REPO, filename="pytorch_model.bin")
             load_kwargs: Dict[str, Any] = {"map_location": "cpu"}
             if "weights_only" in inspect.signature(torch.load).parameters:
-                load_kwargs["weights_only"] = False
+                load_kwargs["weights_only"] = True
             sd = torch.load(weights_file, **load_kwargs)
             final_proj.weight.data.copy_(sd["final_proj.weight"].float())
             final_proj.bias.data.copy_(sd["final_proj.bias"].float())
@@ -118,7 +128,12 @@ def verify_contentvec(onnx_path: Path, expected_dim: int) -> None:
         print(f"  [check] ContentVec {n_samples} сэмплов -> {tuple(out.shape)} | CPU={dt_ms:.1f} мс")
 
 
-def download_rmvpe(base_dir: Path, url: str, force: bool = False) -> None:
+def download_rmvpe(
+    base_dir: Path,
+    url: str,
+    expected_sha256: str | None = RMVPE_ONNX_SHA256,
+    force: bool = False,
+) -> None:
     rmvpe_path = base_dir / "rmvpe.onnx"
     if rmvpe_path.exists() and not force:
         print(f"[RMVPE] Уже существует: {rmvpe_path}")
@@ -133,6 +148,14 @@ def download_rmvpe(base_dir: Path, url: str, force: bool = False) -> None:
 
         urllib.request.urlretrieve(url, str(tmp_path), reporthook=progress)
         print()
+        if expected_sha256:
+            actual = sha256_file(tmp_path)
+            if actual.lower() != expected_sha256.lower():
+                tmp_path.unlink(missing_ok=True)
+                raise RuntimeError(
+                    f"Не совпал SHA-256 для rmvpe.onnx: ожидалось {expected_sha256}, получено {actual}"
+                )
+            print(f"  [SHA-256 OK] {actual}")
         tmp_path.replace(rmvpe_path)
 
 
@@ -159,6 +182,7 @@ def main() -> None:
     parser.add_argument("--skip-rmvpe", action="store_true", help="Не скачивать rmvpe.onnx")
     parser.add_argument("--fp16-only", action="store_true", help="Только пересобрать .fp16.onnx из существующих .onnx")
     parser.add_argument("--rmvpe-url", default=RMVPE_ONNX_URL, help="Ссылка на rmvpe.onnx")
+    parser.add_argument("--rmvpe-sha256", default=RMVPE_ONNX_SHA256, help="Ожидаемый SHA-256 для rmvpe.onnx (пусто — пропустить)")
     parser.add_argument("--force", action="store_true", help="Пересоздать существующие файлы")
     args = parser.parse_args()
 
@@ -170,7 +194,8 @@ def main() -> None:
     if not args.fp16_only:
         export_contentvec(base_dir, with_v1=args.with_v1, force=args.force)
         if not args.skip_rmvpe:
-            download_rmvpe(base_dir, url=args.rmvpe_url, force=args.force)
+            expected = args.rmvpe_sha256.strip() or None
+            download_rmvpe(base_dir, url=args.rmvpe_url, expected_sha256=expected, force=args.force)
 
     build_fp16_variants(base_dir, force=args.force or args.fp16_only)
     print("\nБазовые модели (FP32 + FP16) готовы!")
