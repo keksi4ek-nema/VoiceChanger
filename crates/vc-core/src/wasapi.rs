@@ -25,6 +25,140 @@ pub struct AudioEndpointInfo {
     pub is_virtual_cable: bool,
 }
 
+/// Плавный PI-регулятор дрейфа тактовых частот с непрерывным кубическим ресемплером.
+/// Держит заполнение выходного буфера около `target_pad` без ступенчатых скачков тона и щелчков.
+pub(crate) struct DriftCompensator {
+    target_pad: f64,
+    filtered_pad: f64,
+    integral: f64,
+    ratio: f64,
+    phase: f64,
+    hist: [f32; 3],
+    initialized: bool,
+    recovering: bool,
+}
+
+impl DriftCompensator {
+    const SAMPLE_RATE: f64 = 48_000.0;
+    // Критически демпфированный PI-контур (ω_n ≈ 0.30 рад/с, ζ ≈ 1.05):
+    // быстро сходится при ±300 ppm (отклонение < 0.7 цента) без колебаний
+    const KP: f64 = 1.3e-5;
+    const KI: f64 = 1.9e-6;
+    const NORMAL_MAX_DEV: f64 = 0.0025; // ±0.25% (±2500 ppm) — неслышимая подстройка
+    const EMERGENCY_MAX_DEV: f64 = 0.015; // ±1.5% — мягкое восстановление после фриза ОС
+    const LOW_EMERGENCY_PAD: f64 = 144.0; // 3 мс — вход в восстановление
+    const HIGH_EMERGENCY_PAD: f64 = 1680.0; // 35 мс — вход в восстановление
+    const HEALTHY_LOW_PAD: f64 = 336.0; // 7 мс — выход из восстановления (гистерезис)
+    const HEALTHY_HIGH_PAD: f64 = 960.0; // 20 мс — выход из восстановления (гистерезис)
+
+    pub(crate) fn new(target_pad_frames: f64) -> Self {
+        let target = target_pad_frames.max(240.0);
+        Self {
+            target_pad: target,
+            filtered_pad: target,
+            integral: 0.0,
+            ratio: 1.0,
+            phase: 1.0,
+            hist: [0.0; 3],
+            initialized: false,
+            recovering: false,
+        }
+    }
+
+    #[inline]
+    fn cubic_hermite(y0: f32, y1: f32, y2: f32, y3: f32, t: f32) -> f32 {
+        let c0 = y1;
+        let c1 = 0.5 * (y2 - y0);
+        let c2 = y0 - 2.5 * y1 + 2.0 * y2 - 0.5 * y3;
+        let c3 = 0.5 * (y3 - y0) + 1.5 * (y1 - y2);
+        ((c3 * t + c2) * t + c1) * t + c0
+    }
+
+    /// Пересэмплирует `input` в `out` с учётом текущего `pad_frames`.
+    /// Возвращает `true`, если сработало аварийное восстановление (сильный уход буфера после фриза).
+    pub(crate) fn process(&mut self, input: &[f32], pad_frames: u32, out: &mut Vec<f32>) -> bool {
+        out.clear();
+        let n = input.len();
+        if n == 0 {
+            return false;
+        }
+
+        let raw_pad = pad_frames as f64;
+        let dt_sec = (n as f64) / Self::SAMPLE_RATE;
+
+        if !self.initialized {
+            self.filtered_pad = raw_pad;
+            self.initialized = true;
+        } else {
+            // Экспоненциальное сглаживание (~250 мс) отсекает 10-мс «пилу» прихода пакетов WASAPI
+            let alpha = (1.0 - (-dt_sec / 0.25).exp()).clamp(0.01, 0.5);
+            self.filtered_pad += alpha * (raw_pad - self.filtered_pad);
+        }
+
+        if raw_pad < Self::LOW_EMERGENCY_PAD || raw_pad > Self::HIGH_EMERGENCY_PAD {
+            self.recovering = true;
+        } else if self.recovering
+            && (Self::HEALTHY_LOW_PAD..=Self::HEALTHY_HIGH_PAD).contains(&raw_pad)
+        {
+            self.recovering = false;
+        }
+
+        let emergency = self.recovering;
+        let err = if emergency {
+            // При фризе ОС плавно возвращаем буфер внутрь здорового окна 7..20 мс
+            raw_pad - self.target_pad
+        } else {
+            self.filtered_pad - self.target_pad
+        };
+
+        // Интегральная составляющая накапливает только реальный дрейф кварца (без windup от фризов)
+        if !emergency {
+            self.integral = (self.integral + Self::KI * err * dt_sec)
+                .clamp(-Self::NORMAL_MAX_DEV, Self::NORMAL_MAX_DEV);
+        }
+
+        let max_dev = if emergency {
+            Self::EMERGENCY_MAX_DEV
+        } else {
+            Self::NORMAL_MAX_DEV
+        };
+        let dev = (Self::KP * err + self.integral).clamp(-max_dev, max_dev);
+        self.ratio = 1.0 + dev;
+
+        let approx_out = (((n as f64) / self.ratio).ceil() as usize) + 2;
+        out.reserve(approx_out);
+
+        let hist = self.hist;
+        let at = |idx: usize| -> f32 {
+            if idx < 3 {
+                hist[idx]
+            } else {
+                input[idx - 3]
+            }
+        };
+
+        let limit = (n as f64) + 1.0;
+        while self.phase < limit {
+            let i = self.phase.floor() as usize;
+            let frac = (self.phase - (i as f64)) as f32;
+            let sample = Self::cubic_hermite(at(i - 1), at(i), at(i + 1), at(i + 2), frac);
+            out.push(sample);
+            self.phase += self.ratio;
+        }
+
+        self.phase -= n as f64;
+        let total = 3 + n;
+        self.hist = [at(total - 3), at(total - 2), at(total - 1)];
+
+        emergency
+    }
+
+    #[cfg(test)]
+    fn current_ratio(&self) -> f64 {
+        self.ratio
+    }
+}
+
 #[cfg(windows)]
 mod win_impl {
     use super::AudioEndpointInfo;
@@ -44,6 +178,7 @@ mod win_impl {
     const E_COMMUNICATIONS: u32 = 2;
 
     const AUDCLNT_SHAREMODE_SHARED: u32 = 0;
+    const AUDCLNT_STREAMFLAGS_EVENTCALLBACK: u32 = 0x0004_0000;
     const AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM: u32 = 0x8000_0000;
     const AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY: u32 = 0x0800_0000;
     const AUDCLNT_BUFFERFLAGS_SILENT: u32 = 0x0000_0002;
@@ -146,6 +281,18 @@ mod win_impl {
         n_block_align: u16,
         w_bits_per_sample: u16,
         cb_size: u16,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateEventW(
+            lp_event_attributes: *mut c_void,
+            b_manual_reset: i32,
+            b_initial_state: i32,
+            lp_name: *const u16,
+        ) -> isize;
+        fn WaitForSingleObject(h_handle: isize, dw_milliseconds: u32) -> u32;
+        fn CloseHandle(h_object: isize) -> i32;
     }
 
     #[link(name = "ole32")]
@@ -312,7 +459,7 @@ mod win_impl {
         start: unsafe extern "system" fn(*mut c_void) -> i32,                          // 10
         stop: unsafe extern "system" fn(*mut c_void) -> i32,                           // 11
         reset: unsafe extern "system" fn(*mut c_void) -> i32,                          // 12
-        _set_event_handle: usize,                                                      // 13
+        set_event_handle: unsafe extern "system" fn(*mut c_void, isize) -> i32,        // 13
         get_service: unsafe extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> i32, // 14
     }
 
@@ -604,6 +751,7 @@ mod win_impl {
     unsafe fn open_audio_client(
         device_id: &str,
         buf_duration_100ns: i64,
+        extra_flags: u32,
     ) -> Result<(*mut c_void, bool, u32), String> {
         let enumerator = create_enumerator()?;
         let evtbl = *(enumerator as *const *const IMMDeviceEnumeratorVtbl);
@@ -625,7 +773,7 @@ mod win_impl {
         }
 
         let cvtbl = *(client as *const *const IAudioClientVtbl);
-        let flags = AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+        let flags = AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY | extra_flags;
 
         let fmt_f32 = make_f32_format();
         let hr_f32 = ((*cvtbl).initialize)(
@@ -666,11 +814,13 @@ mod win_impl {
         Ok((client, is_float, buf_frames.max(480)))
     }
 
-    /// Прямой WASAPI-захват с физического микрофона (48 кГц моно, f32/i16).
+    /// Прямой WASAPI-захват с физического микрофона (48 кГц моно, f32/i16)
+    /// в событийном режиме (Event-Driven) с безопасным откатом в режим опроса.
     pub struct WasapiCapture {
         _com: ComGuard,
         client: *mut c_void,
         capture: *mut c_void,
+        event_handle: isize,
         is_float: bool,
     }
 
@@ -678,27 +828,87 @@ mod win_impl {
         pub fn open(device_id: &str) -> Result<Self, String> {
             let com = ComGuard::init();
             unsafe {
-                // 100 мс буфер захвата (1_000_000 * 100 нс): 0 доп. задержки, но защита от потерь пакетов при фризах CS2
-                let (client, is_float, _buf_frames) = open_audio_client(device_id, 1_000_000)?;
+                // 100 мс буфер захвата (1_000_000 * 100 нс): 0 доп. задержки, но защита от потерь пакетов при фризах игр
+                let ev = CreateEventW(ptr::null_mut(), 0, 0, ptr::null());
+                let mut event_handle = 0isize;
+                let (client, is_float, _buf_frames) = if ev != 0 {
+                    match open_audio_client(device_id, 1_000_000, AUDCLNT_STREAMFLAGS_EVENTCALLBACK) {
+                        Ok((client, is_float, buf_frames)) => {
+                            let cvtbl = *(client as *const *const IAudioClientVtbl);
+                            let hr_ev = ((*cvtbl).set_event_handle)(client, ev);
+                            if hr_ev >= 0 {
+                                event_handle = ev;
+                                (client, is_float, buf_frames)
+                            } else {
+                                com_release(client);
+                                CloseHandle(ev);
+                                crate::diag::log_warn(
+                                    "wasapi",
+                                    format!(
+                                        "SetEventHandle вернул 0x{:08X} — откат захвата в режим опроса",
+                                        hr_ev as u32
+                                    ),
+                                );
+                                open_audio_client(device_id, 1_000_000, 0)?
+                            }
+                        }
+                        Err(err) => {
+                            CloseHandle(ev);
+                            crate::diag::log_warn(
+                                "wasapi",
+                                format!(
+                                    "Событийный режим захвата недоступен ({err}) — откат в режим опроса"
+                                ),
+                            );
+                            open_audio_client(device_id, 1_000_000, 0)?
+                        }
+                    }
+                } else {
+                    open_audio_client(device_id, 1_000_000, 0)?
+                };
+
                 let cvtbl = *(client as *const *const IAudioClientVtbl);
                 let mut capture: *mut c_void = ptr::null_mut();
                 let hr = ((*cvtbl).get_service)(client, &IID_IAUDIO_CAPTURE_CLIENT, &mut capture);
                 if hr < 0 || capture.is_null() {
                     com_release(client);
+                    if event_handle != 0 {
+                        CloseHandle(event_handle);
+                    }
                     return Err(format!("GetService(IAudioCaptureClient) failed: 0x{:08X}", hr as u32));
                 }
                 let hr_start = ((*cvtbl).start)(client);
                 if hr_start < 0 {
                     com_release(capture);
                     com_release(client);
+                    if event_handle != 0 {
+                        CloseHandle(event_handle);
+                    }
                     return Err(format!("WasapiCapture::Start failed: 0x{:08X}", hr_start as u32));
                 }
                 Ok(Self {
                     _com: com,
                     client,
                     capture,
+                    event_handle,
                     is_float,
                 })
+            }
+        }
+
+        /// Возвращает `true`, если захват работает в событийном режиме (без 1-мс поллинга).
+        pub fn is_event_driven(&self) -> bool {
+            self.event_handle != 0
+        }
+
+        /// Ожидает системное событие готовности пакета от аудиодрайвера (или спит 1 мс при fallback).
+        pub fn wait_for_data(&self, timeout_ms: u32) {
+            if self.event_handle != 0 {
+                unsafe {
+                    let _ = WaitForSingleObject(self.event_handle, timeout_ms);
+                }
+            } else {
+                std::thread::sleep(std::time::Duration::from_millis(1));
             }
         }
 
@@ -766,19 +976,23 @@ mod win_impl {
                 }
                 com_release(self.capture);
                 com_release(self.client);
+                if self.event_handle != 0 {
+                    CloseHandle(self.event_handle);
+                    self.event_handle = 0;
+                }
             }
         }
     }
 
     /// Прямой WASAPI-вывод в `CABLE Input` / наушники (48 кГц моно, f32/i16)
-    /// с плавной беспороговой PLL-компенсацией дрейфа кварца (без щелчков и без underrun!).
+    /// с плавной PI-компенсацией дрейфа кварца и кубической интерполяцией (без щелчков и дрожи тона).
     pub struct WasapiRender {
         _com: ComGuard,
         client: *mut c_void,
         render: *mut c_void,
         is_float: bool,
         buffer_frames: u32,
-        last_sample: f32,
+        drift: super::DriftCompensator,
         scratch: Vec<f32>,
     }
 
@@ -786,8 +1000,8 @@ mod win_impl {
         pub fn open(device_id: &str) -> Result<Self, String> {
             let com = ComGuard::init();
             unsafe {
-                // 100 мс выходной буфер (1_000_000 * 100 нс) с 25-мс (1200 фреймов) предзаполнением
-                let (client, is_float, buffer_frames) = open_audio_client(device_id, 1_000_000)?;
+                // 100 мс выходной буфер (1_000_000 * 100 нс) с целевым наполнением 13 мс (624 фрейма)
+                let (client, is_float, buffer_frames) = open_audio_client(device_id, 1_000_000, 0)?;
                 let cvtbl = *(client as *const *const IAudioClientVtbl);
                 let mut render: *mut c_void = ptr::null_mut();
                 let hr = ((*cvtbl).get_service)(client, &IID_IAUDIO_RENDER_CLIENT, &mut render);
@@ -799,9 +1013,9 @@ mod win_impl {
                     ));
                 }
 
-                // Предзаполняем 10 мс тишины (480 сэмплов) — минимальная задержка при стабильной работе CABLE Input
+                // Предзаполняем 13 мс тишины (624 фрейма) — центр рабочего окна PI-регулятора
                 let rvtbl = *(render as *const *const IAudioRenderClientVtbl);
-                let prefill = 480u32.min(buffer_frames / 2);
+                let prefill = 624u32.min(buffer_frames / 2);
                 let mut dst_ptr: *mut u8 = ptr::null_mut();
                 if ((*rvtbl).get_buffer)(render, prefill, &mut dst_ptr) >= 0 && !dst_ptr.is_null() {
                     let byte_len = (prefill as usize) * if is_float { 4 } else { 2 };
@@ -825,7 +1039,7 @@ mod win_impl {
                     render,
                     is_float,
                     buffer_frames,
-                    last_sample: 0.0,
+                    drift: super::DriftCompensator::new(prefill as f64),
                     scratch: Vec::with_capacity(2048),
                 })
             }
@@ -844,11 +1058,8 @@ mod win_impl {
             }
         }
 
-        /// Записывает сэмплы с плавной линейной PLL-подстройкой тактовых частот:
-        /// - при `pad > 36 мс` (1728 фреймов): плавно сжимает пакет на 4–8 сэмплов (без щелчка!);
-        /// - при `pad < 14 мс` (672 фрейма): плавно растягивает пакет на 4–12 сэмплов (защита от опустошения CABLE Input!).
-        ///
-        /// Возвращает `Ok(drift_adjusted)` (> 0, если сработала подстройка дрейфа).
+        /// Записывает сэмплы с плавной PI-компенсацией дрейфа кварца и кубической интерполяцией.
+        /// Возвращает `Ok(drift_events)` (> 0 только при аварийном восстановлении после фриза/переполнения).
         pub fn write_samples(&mut self, samples: &[f32]) -> Result<usize, i32> {
             if samples.is_empty() {
                 return Ok(0);
@@ -859,53 +1070,14 @@ mod win_impl {
                 return Ok(samples.len());
             }
 
-            let in_len = samples.len();
-            let mut drift_events = 0usize;
+            let emergency = self.drift.process(samples, pad, &mut self.scratch);
+            let mut drift_events = usize::from(emergency);
 
-            // Целевое окно наполнения: 7..20 мс (336..960 фреймов @ 48 кГц) — вдвое ниже задержка без щелчков
-            let desired_len = if pad > 1344 && in_len >= 96 {
-                drift_events = 1;
-                in_len - 8
-            } else if pad > 960 && in_len >= 96 {
-                drift_events = 1;
-                in_len - 4
-            } else if pad < 192 && in_len >= 96 {
-                drift_events = 1;
-                in_len + 12
-            } else if pad < 336 && in_len >= 96 {
-                drift_events = 1;
-                in_len + 4
-            } else {
-                in_len
-            };
-
-            let src_slice: &[f32] = if desired_len != in_len {
-                self.scratch.clear();
-                self.scratch.reserve(desired_len);
-                let prev = self.last_sample;
-                let ratio = (in_len as f64) / (desired_len as f64);
-                for o in 0..desired_len {
-                    let pos = ((o as f64) + 0.5) * ratio - 0.5;
-                    let i0 = pos.floor() as isize;
-                    let frac = (pos - (i0 as f64)) as f32;
-                    let s0 = if i0 < 0 {
-                        prev
-                    } else {
-                        samples[(i0 as usize).min(in_len - 1)]
-                    };
-                    let s1 = samples[((i0 + 1).max(0) as usize).min(in_len - 1)];
-                    self.scratch.push(s0 + (s1 - s0) * frac);
-                }
-                &self.scratch
-            } else {
-                samples
-            };
-
-            let to_write = src_slice.len().min(free);
+            let to_write = self.scratch.len().min(free);
             if to_write == 0 {
-                return Ok(in_len);
+                return Ok(samples.len());
             }
-            if to_write < src_slice.len() {
+            if to_write < self.scratch.len() {
                 drift_events = drift_events.max(1);
             }
 
@@ -919,13 +1091,13 @@ mod win_impl {
                 if !dst_ptr.is_null() {
                     if self.is_float {
                         let out = std::slice::from_raw_parts_mut(dst_ptr, to_write * 4);
-                        for (i, &s) in src_slice[..to_write].iter().enumerate() {
+                        for (i, &s) in self.scratch[..to_write].iter().enumerate() {
                             let bytes = s.clamp(-1.0, 1.0).to_le_bytes();
                             out[i * 4..i * 4 + 4].copy_from_slice(&bytes);
                         }
                     } else {
                         let out = std::slice::from_raw_parts_mut(dst_ptr, to_write * 2);
-                        for (i, &s) in src_slice[..to_write].iter().enumerate() {
+                        for (i, &s) in self.scratch[..to_write].iter().enumerate() {
                             let pcm = (s.clamp(-1.0, 1.0) * 32767.0).round() as i16;
                             let bytes = pcm.to_le_bytes();
                             out[i * 2..i * 2 + 2].copy_from_slice(&bytes);
@@ -937,7 +1109,6 @@ mod win_impl {
                     return Err(hr_rel);
                 }
             }
-            self.last_sample = src_slice[to_write - 1];
             Ok(drift_events)
         }
     }
@@ -1059,5 +1230,103 @@ pub fn ensure_real_playback_default() -> Option<String> {
         Some(real_out.name)
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::DriftCompensator;
+    use std::f32::consts::PI;
+
+    #[test]
+    fn test_drift_compensator_tracks_clock_mismatch() {
+        for drift_ppm in [300.0f64, -300.0f64] {
+            let target = 624.0;
+            let mut comp = DriftCompensator::new(target);
+            let mut pad = target;
+            let input = vec![0.25f32; 480];
+            let mut out = Vec::with_capacity(512);
+            let mut emergency_count = 0usize;
+
+            // Имитируем 20 секунд работы с расхождением кварца ±300 ppm и ±2 мс джиттером пакетов
+            let consume_per_pkt = 480.0 * (1.0 - drift_ppm * 1e-6);
+            for step in 0..2000 {
+                let jitter = if step % 2 == 0 { 48.0 } else { -48.0 };
+                let observed_pad = (pad + jitter).max(0.0).round() as u32;
+                if comp.process(&input, observed_pad, &mut out) {
+                    emergency_count += 1;
+                }
+                pad = (pad + (out.len() as f64) - consume_per_pkt).max(0.0);
+            }
+
+            assert_eq!(emergency_count, 0, "drift_ppm={drift_ppm} triggered emergency");
+            assert!(
+                (pad - target).abs() < 35.0,
+                "drift_ppm={drift_ppm}: pad={pad:.1} drifted from target={target}"
+            );
+            let expected_ratio = 1.0 / (1.0 - drift_ppm * 1e-6);
+            assert!(
+                (comp.current_ratio() - expected_ratio).abs() < 2e-4,
+                "drift_ppm={drift_ppm}: ratio={:.6}, expected={:.6}",
+                comp.current_ratio(),
+                expected_ratio
+            );
+        }
+    }
+
+    #[test]
+    fn test_drift_compensator_sine_is_click_free() {
+        let mut comp = DriftCompensator::new(624.0);
+        let mut out = Vec::with_capacity(512);
+        let mut all_out = Vec::new();
+        let freq = 440.0f32;
+
+        // 20 пакетов по 10 мс непрерывной синусоиды под умеренным дрейфом (+4 мс сверх цели)
+        let mut idx = 0usize;
+        for _ in 0..20 {
+            let chunk: Vec<f32> = (0..480)
+                .map(|_| {
+                    let s = (2.0 * PI * freq * (idx as f32) / 48_000.0).sin() * 0.8;
+                    idx += 1;
+                    s
+                })
+                .collect();
+            let _ = comp.process(&chunk, 816, &mut out);
+            all_out.extend_from_slice(&out);
+        }
+
+        // Пропускаем стартовые 4 сэмпла прогрева истории и проверяем отсутствие скачков на стыках
+        let max_expected_step = 0.8 * (2.0 * PI * freq / 48_000.0) * 1.05;
+        let max_delta = all_out[4..]
+            .windows(2)
+            .map(|w| (w[1] - w[0]).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_delta <= max_expected_step,
+            "Обнаружен щелчок на стыке: max_delta={max_delta:.5} > {max_expected_step:.5}"
+        );
+    }
+
+    #[test]
+    fn test_drift_compensator_recovers_from_freeze() {
+        let target = 624.0;
+        let mut comp = DriftCompensator::new(target);
+        let input = vec![0.1f32; 480];
+        let mut out = Vec::with_capacity(512);
+
+        // Резкий скачок буфера до 45 мс (2160 фреймов) после фриза
+        let mut pad = 2160.0f64;
+        let mut saw_emergency = false;
+        for _ in 0..400 {
+            if comp.process(&input, pad.round() as u32, &mut out) {
+                saw_emergency = true;
+            }
+            pad = (pad + (out.len() as f64) - 480.0).max(0.0);
+        }
+        assert!(saw_emergency, "Аварийный скачок должен фиксироваться");
+        assert!(
+            (pad - target).abs() < 250.0,
+            "Буфер не восстановился к цели после фриза: pad={pad:.1}"
+        );
     }
 }
