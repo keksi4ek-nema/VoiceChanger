@@ -96,8 +96,8 @@ fn default_true() -> bool { true }
 fn default_contentvec_backend() -> String { "cpu".to_string() }
 fn default_f0_backend() -> String { "cpu".to_string() }
 fn default_cpu_threads() -> usize { 8 }
-fn default_block_ms() -> u32 { 180 }
-fn default_extra_context_ms() -> u32 { 160 }
+fn default_block_ms() -> u32 { 120 }
+fn default_extra_context_ms() -> u32 { 120 }
 fn default_right_pad_ms() -> u32 { 20 }
 fn default_sola_fade_ms() -> u32 { 20 }
 fn default_sola_search_ms() -> u32 { 10 }
