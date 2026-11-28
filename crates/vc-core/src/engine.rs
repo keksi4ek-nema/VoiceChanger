@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
@@ -381,6 +381,13 @@ impl VoiceEngine {
                 let mut need_reopen = true;
                 let mut last_reopen_try = Instant::now() - Duration::from_secs(5);
                 let mut buf: Vec<f32> = Vec::with_capacity(4096);
+                // Кольцевой буфер последних ~450 мс микрофона (48 кГц) для тёплого старта нового голоса (L8)
+                const MIC_HISTORY_CAP: usize = 21_600;
+                let mut mic_history: VecDeque<f32> = VecDeque::with_capacity(MIC_HISTORY_CAP + 1024);
+                let mut mic_history_scratch: Vec<f32> = Vec::with_capacity(MIC_HISTORY_CAP);
+                let mut switch_fade_rem: usize = 0;
+                let mut switch_fade_from: f32 = 0.0;
+                let mut last_emitted_sample: f32 = 0.0;
 
                 let mut smooth_in_db = -90.0f32;
                 let mut smooth_out_db = -90.0f32;
@@ -412,20 +419,47 @@ impl VoiceEngine {
                     while let Ok(cmd) = cmd_rx.try_recv() {
                         match cmd {
                             EngineCommand::VoiceModNext(reply) => {
-                                let slot = pool.trigger_voice_mod_next();
-                                noise_gate.reset();
+                                mic_history_scratch.clear();
+                                let (h1, h2) = mic_history.as_slices();
+                                mic_history_scratch.extend_from_slice(h1);
+                                mic_history_scratch.extend_from_slice(h2);
+                                let prev_slot = pool.active_slot_number();
+                                let slot = pool.trigger_voice_mod_next_with_context(
+                                    &mic_history_scratch,
+                                    48_000,
+                                );
+                                if slot != prev_slot {
+                                    switch_fade_from = last_emitted_sample;
+                                    switch_fade_rem = 480; // 10 мс плавный стык без щелчка
+                                }
                                 sync_wasapi_state(&pool, gate_enabled, &snapshot_worker, &meters_worker);
                                 let _ = reply.send(slot);
                             }
                             EngineCommand::VoiceModOff(reply) => {
+                                let prev_slot = pool.active_slot_number();
                                 let slot = pool.trigger_voice_mod_off();
-                                noise_gate.reset();
+                                if slot != prev_slot {
+                                    switch_fade_from = last_emitted_sample;
+                                    switch_fade_rem = 480;
+                                }
                                 sync_wasapi_state(&pool, gate_enabled, &snapshot_worker, &meters_worker);
                                 let _ = reply.send(slot);
                             }
                             EngineCommand::SelectSlot(target, reply) => {
-                                let res = pool.select_slot(target);
-                                noise_gate.reset();
+                                mic_history_scratch.clear();
+                                let (h1, h2) = mic_history.as_slices();
+                                mic_history_scratch.extend_from_slice(h1);
+                                mic_history_scratch.extend_from_slice(h2);
+                                let prev_slot = pool.active_slot_number();
+                                let res = pool.select_slot_with_context(
+                                    target,
+                                    &mic_history_scratch,
+                                    48_000,
+                                );
+                                if res.is_some() && res != Some(prev_slot) {
+                                    switch_fade_from = last_emitted_sample;
+                                    switch_fade_rem = 480;
+                                }
                                 sync_wasapi_state(&pool, gate_enabled, &snapshot_worker, &meters_worker);
                                 let _ = reply.send(res);
                             }
@@ -609,9 +643,28 @@ impl VoiceEngine {
                                     };
 
                                     noise_gate.process(&mut buf, 48_000, 1);
+                                    // Сохраняем очищенный сигнал микрофона в кольцевой буфер для L8
+                                    mic_history.extend(buf.iter().copied());
+                                    if mic_history.len() > MIC_HISTORY_CAP {
+                                        let excess = mic_history.len() - MIC_HISTORY_CAP;
+                                        mic_history.drain(..excess);
+                                    }
                                     if let Some(active) = pool.active_loaded_slot_mut() {
                                         active.processor.process(&mut buf, 48_000, 1);
                                         limiter.process(&mut buf, active.profile.gain_db);
+                                    }
+                                    if switch_fade_rem > 0 {
+                                        for s in buf.iter_mut() {
+                                            if switch_fade_rem == 0 {
+                                                break;
+                                            }
+                                            let t = 1.0 - (switch_fade_rem as f32 / 480.0);
+                                            *s = switch_fade_from * (1.0 - t) + *s * t;
+                                            switch_fade_rem -= 1;
+                                        }
+                                    }
+                                    if let Some(&last) = buf.last() {
+                                        last_emitted_sample = last;
                                     }
 
                                     let out_db = chunk_rms_db(&buf);
@@ -719,6 +772,11 @@ impl VoiceEngine {
                             &mut drift_trims,
                             &mut glitches,
                             &limiter,
+                            &mut mic_history,
+                            &mut mic_history_scratch,
+                            &mut switch_fade_rem,
+                            &mut switch_fade_from,
+                            &mut last_emitted_sample,
                         );
                         thread::sleep(Duration::from_millis(20));
                     }

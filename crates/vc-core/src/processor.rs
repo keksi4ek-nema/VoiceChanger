@@ -7,6 +7,11 @@ use crate::config::{BuiltinDspKind, VoiceEngineConfig, VoiceProfile};
 pub trait VoiceProcessor: Send {
     fn process(&mut self, samples: &mut [f32], sample_rate: u32, channels: usize);
     fn reset(&mut self);
+    /// Тёплый старт при переключении голоса: получает последние сэмплы микрофона (моно),
+    /// чтобы не сбрасывать акустический контекст в нули и сократить паузу на старте фразы.
+    fn warm_start(&mut self, _recent_mono: &[f32], _sample_rate: u32) {
+        self.reset();
+    }
     fn backend_label(&self) -> &'static str;
     /// Причина недоступности процессора (например, ошибка загрузки RVC-модели).
     /// В этом состоянии процессор обязан работать в режиме fail-closed (выдавать тишину).

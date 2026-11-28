@@ -181,6 +181,15 @@ impl ActivePoolRuntime {
 
     /// Хоткей «Включить Войс мод»: переключает на следующий заполненный голос в слотах 2–5 по кругу.
     pub fn trigger_voice_mod_next(&mut self) -> usize {
+        self.trigger_voice_mod_next_with_context(&[], 48_000)
+    }
+
+    /// Переключение на следующий голос по кругу с передачей живого контекста микрофона (L8).
+    pub fn trigger_voice_mod_next_with_context(
+        &mut self,
+        recent_mono: &[f32],
+        sample_rate: u32,
+    ) -> usize {
         let start = if self.active_index == 0 {
             0
         } else {
@@ -193,8 +202,14 @@ impl ActivePoolRuntime {
                 if !slot.is_available() {
                     continue;
                 }
-                slot.processor.reset();
-                self.active_index = candidate + 1;
+                if self.active_index != candidate + 1 {
+                    if recent_mono.is_empty() {
+                        slot.processor.reset();
+                    } else {
+                        slot.processor.warm_start(recent_mono, sample_rate);
+                    }
+                    self.active_index = candidate + 1;
+                }
                 return self.active_slot_number();
             }
         }
@@ -211,6 +226,16 @@ impl ActivePoolRuntime {
 
     /// Прямой выбор слота 1..=5 (пустой слот не активируется).
     pub fn select_slot(&mut self, slot_number: usize) -> Option<usize> {
+        self.select_slot_with_context(slot_number, &[], 48_000)
+    }
+
+    /// Прямой выбор слота 1..=5 с передачей живого контекста микрофона (L8).
+    pub fn select_slot_with_context(
+        &mut self,
+        slot_number: usize,
+        recent_mono: &[f32],
+        sample_rate: u32,
+    ) -> Option<usize> {
         if slot_number == 1 {
             self.active_index = 0;
             return Some(1);
@@ -220,8 +245,14 @@ impl ActivePoolRuntime {
                 if !slot.is_available() {
                     return None;
                 }
-                slot.processor.reset();
-                self.active_index = slot_number - 1;
+                if self.active_index != slot_number - 1 {
+                    if recent_mono.is_empty() {
+                        slot.processor.reset();
+                    } else {
+                        slot.processor.warm_start(recent_mono, sample_rate);
+                    }
+                    self.active_index = slot_number - 1;
+                }
                 return Some(slot_number);
             }
         }
