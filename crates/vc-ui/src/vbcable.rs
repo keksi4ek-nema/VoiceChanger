@@ -245,167 +245,53 @@ fn run_install_blocking(
         }
     }
 
-    let force_extract = if local_zip_to_extract.is_some() { "$true" } else { "$false" };
-    let direct_exe = local_exe_path
-        .as_ref()
-        .map(|p| ps_single_quote(&p.display().to_string()))
-        .unwrap_or_default();
+    // Удаляем устаревший временный .ps1, если остался от старой версии
+    let _ = fs::remove_file(vb_dir.join("install_vbcable.ps1"));
+    let _ = &log_path;
 
-    // ВАЖНО: 100% чистый ASCII в .ps1, чтобы Windows PowerShell 5.1 гарантированно
-    // парсил скрипт без ошибок кодировки (UTF-8 vs Win-1251)!
-    let script_path = vb_dir.join("install_vbcable.ps1");
-    let script = format!(
-        r#"$ErrorActionPreference = 'Stop'
-$vbDir = '{vb_dir}'
-$logFile = '{log_file}'
-$zipPath = Join-Path $vbDir 'VBCABLE_Driver_Pack.zip'
-$directExe = '{direct_exe}'
-$forceExtract = {force_extract}
+    // 1. Все сетевые операции и распаковка выполняются БЕЗ прав администратора
+    let setup_exe = if let Some(exe) = local_exe_path {
+        vc_core::log_info("vbcable", format!("Используется выбранный установщик: {}", exe.display()));
+        exe
+    } else {
+        let zip_path = vb_dir.join("VBCABLE_Driver_Pack.zip");
+        let cached_exe = if local_zip_to_extract.is_none() {
+            find_file_recursive(&vb_dir, "VBCABLE_Setup_x64.exe")
+        } else {
+            None
+        };
 
-function Write-Log([string]$msg) {{
-    $ts = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss')
-    Add-Content -Path $logFile -Value "[$ts] $msg" -Encoding UTF8
-}}
-
-try {{
-    Write-Log "START VB-Cable installer (PS $($PSVersionTable.PSVersion))"
-    New-Item -ItemType Directory -Force -Path $vbDir | Out-Null
-
-    $setupExe = $null
-    if ($directExe -and (Test-Path $directExe)) {{
-        $setupExe = $directExe
-        Write-Log "Using user-selected installer: $setupExe"
-    }} else {{
-        if (-not $forceExtract) {{
-            $found = Get-ChildItem -Path $vbDir -Filter 'VBCABLE_Setup_x64.exe' -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
-            if ($found) {{
-                $setupExe = $found.FullName
-                Write-Log "Found cached installer: $setupExe"
-            }}
-        }}
-
-        if (-not $setupExe) {{
-            if (-not $forceExtract -or -not (Test-Path $zipPath)) {{
-                try {{
-                    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 -bor 12288
-                }} catch {{
-                    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-                }}
-
-                $urls = @(
-                    'https://download.vb-audio.com/Download_CABLE/VBCABLE_Driver_Pack46.zip',
-                    'https://download.vb-audio.com/Download_CABLE/VBCABLE_Driver_Pack45.zip',
-                    'https://download.vb-audio.com/Download_CABLE/VBCABLE_Driver_Pack43.zip'
+        if let Some(exe) = cached_exe {
+            vc_core::log_info("vbcable", format!("Найден кэшированный установщик: {}", exe.display()));
+            exe
+        } else {
+            if local_zip_to_extract.is_none() || !zip_path.is_file() {
+                set_status(state, "Скачиваем официальный архив VB-Cable с vb-audio.com...");
+                download_vbcable_zip(&zip_path)?;
+            }
+            set_status(state, "Распаковываем архив VB-Cable (с проверкой путей)...");
+            safe_extract_zip_unprivileged(&zip_path, &vb_dir)?;
+            find_file_recursive(&vb_dir, "VBCABLE_Setup_x64.exe").ok_or_else(|| {
+                (
+                    "В архиве VB-Cable не найден файл VBCABLE_Setup_x64.exe.".to_string(),
+                    Some(format!("Проверьте содержимое архива в {}", vb_dir.display())),
                 )
-                $downloaded = $false
-                $lastErr = ''
-                foreach ($u in $urls) {{
-                    Write-Log "Downloading $u ..."
-                    try {{
-                        $wc = New-Object System.Net.WebClient
-                        $wc.Headers.Add('User-Agent', 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)')
-                        $wc.DownloadFile($u, $zipPath)
-                        if ((Test-Path $zipPath) -and ((Get-Item $zipPath).Length -gt 200000)) {{
-                            $size = (Get-Item $zipPath).Length
-                            Write-Log "Downloaded OK ($size bytes) from $u"
-                            $downloaded = $true
-                            break
-                        }}
-                    }} catch {{
-                        $lastErr = $_.Exception.Message
-                        Write-Log "Download failed from $u : $lastErr"
-                    }}
-                }}
-                if (-not $downloaded) {{
-                    throw "DOWNLOAD_FAILED: $lastErr"
-                }}
-            }}
-
-            Write-Log "Extracting $zipPath to $vbDir ..."
-            Expand-Archive -Path $zipPath -DestinationPath $vbDir -Force
-            $found = Get-ChildItem -Path $vbDir -Filter 'VBCABLE_Setup_x64.exe' -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
-            if (-not $found) {{
-                throw "SETUP_EXE_NOT_FOUND in $vbDir"
-            }}
-            $setupExe = $found.FullName
-            Write-Log "Extracted installer: $setupExe"
-        }}
-    }}
-
-    $sig = Get-AuthenticodeSignature -FilePath $setupExe
-    $signer = ''
-    if ($sig.SignerCertificate) {{ $signer = $sig.SignerCertificate.Subject }}
-    Write-Log "Authenticode: status=$($sig.Status) signer=$signer"
-    if ($sig.Status -ne 'Valid' -or $signer -notmatch 'BUREL VINCENT|VB-Audio|Vincent Burel') {{
-        throw "SIGNATURE_INVALID: status=$($sig.Status) signer=$signer"
-    }}
-
-    $workDir = Split-Path -Parent $setupExe
-    Write-Log "Running silent install: $setupExe -i -h (cwd=$workDir)"
-    $p = Start-Process -FilePath $setupExe -ArgumentList @('-i', '-h') -WorkingDirectory $workDir -Wait -PassThru
-    Write-Log "VBCABLE_Setup_x64.exe finished with ExitCode=$($p.ExitCode)"
-
-    Write-Log "DONE OK"
-    exit 0
-}} catch {{
-    $errMsg = $_.Exception.Message
-    $lineNo = $_.InvocationInfo.ScriptLineNumber
-    Write-Log "FATAL ERROR at line $lineNo : $errMsg"
-    exit 1
-}}
-"#,
-        vb_dir = ps_single_quote(&vb_dir.display().to_string()),
-        log_file = ps_single_quote(&log_path.display().to_string()),
-        direct_exe = direct_exe,
-        force_extract = force_extract,
-    );
-
-    fs::write(&script_path, script.as_bytes()).map_err(|e| {
-        (
-            "Не удалось создать скрипт установки VB-Cable".to_string(),
-            Some(e.to_string()),
-        )
-    })?;
-
-    set_status(
-        state,
-        "Подтвердите окно администратора Windows — скачивается и устанавливается VB-Cable...",
-    );
-
-    // Запускаем повышенный PowerShell и честно возвращаем его ExitCode (1223 = отмена UAC)
-    let launcher_ps = format!(
-        "try {{ $p = Start-Process -FilePath 'powershell.exe' -Verb RunAs -Wait -PassThru -WindowStyle Hidden -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-File','{}'); exit $p.ExitCode }} catch {{ exit 1223 }}",
-        ps_single_quote(&script_path.display().to_string())
-    );
-
-    let mut cmd = Command::new("powershell.exe");
-    cmd.args(["-NoProfile", "-Command", &launcher_ps]);
-    #[cfg(windows)]
-    {
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-
-    let exit_code = match cmd.status() {
-        Ok(st) => st.code().unwrap_or(-1),
-        Err(e) => {
-            return Err((
-                "Не удалось запустить PowerShell для установки драйвера".to_string(),
-                Some(e.to_string()),
-            ));
+            })?
         }
     };
 
-    // Считываем подробный лог установщика и заносим его в журнал приложения
-    let install_log = fs::read_to_string(&log_path).unwrap_or_default();
-    if !install_log.trim().is_empty() {
-        for line in install_log.lines() {
-            if line.contains("FATAL ERROR") || line.contains("failed") {
-                vc_core::log_warn("vbcable-ps", line);
-            } else {
-                vc_core::log_info("vbcable-ps", line);
-            }
-        }
-    }
+    // 2. Предварительная проверка Authenticode-подписи (строгое совпадение CN/O издателя)
+    set_status(state, "Проверяем цифровую подпись установщика VB-Audio...");
+    verify_vbcable_signature(&setup_exe)?;
+
+    // 3. Прямой запуск подписанного VBCABLE_Setup_x64.exe через UAC (ShellExecuteExW "runas")
+    // Никаких промежуточных .ps1-скриптов с правами администратора!
+    set_status(
+        state,
+        "Подтвердите окно администратора Windows — устанавливается драйвер VB-Cable...",
+    );
+    let work_dir = setup_exe.parent().unwrap_or(&vb_dir);
+    let exit_code = run_elevated_exe(&setup_exe, "-i -h", work_dir)?;
 
     if exit_code == 1223 {
         return Err((
@@ -413,45 +299,10 @@ try {{
             Some("Нажмите «Установить в 1 клик» и выберите «Да» в запросе Windows.".to_string()),
         ));
     }
-
     if exit_code != 0 {
-        let fatal_line = install_log
-            .lines()
-            .rev()
-            .find(|l| {
-                l.contains("FATAL ERROR")
-                    || l.contains("DOWNLOAD_FAILED")
-                    || l.contains("SIGNATURE_INVALID")
-            })
-            .map(|s| s.to_string());
-
-        if install_log.contains("SIGNATURE_INVALID") {
-            return Err((
-                "Проверка цифровой подписи установщика VB-Cable не пройдена — запуск заблокирован.".to_string(),
-                Some(
-                    fatal_line.unwrap_or_else(|| {
-                        "Ожидается действительная подпись разработчика VB-Audio (BUREL VINCENT). Скачайте официальный архив с https://vb-audio.com/Cable/.".to_string()
-                    }),
-                ),
-            ));
-        }
-
-        if install_log.contains("DOWNLOAD_FAILED") {
-            return Err((
-                "Не удалось скачать VB-Cable с сайта vb-audio.com (нет доступа к серверу).".to_string(),
-                Some(
-                    fatal_line.unwrap_or_else(|| {
-                        "Скачайте актуальный VBCABLE_Driver_Pack*.zip вручную с https://vb-audio.com/Cable/ и нажмите «Выбрать .zip / .exe вручную».".to_string()
-                    }),
-                ),
-            ));
-        }
-
         return Err((
             format!("Установщик VB-Cable завершился с ошибкой (код {}).", exit_code),
-            fatal_line.or_else(|| {
-                Some(format!("Подробности смотрите в {}", log_path.display()))
-            }),
+            Some("Попробуйте запустить установку повторно или установить VBCABLE_Setup_x64.exe вручную.".to_string()),
         ));
     }
 
@@ -489,4 +340,283 @@ try {{
             Some("Перезагрузите компьютер — после перезапуска VoIceChange подключится автоматически.".to_string()),
         ))
     }
+}
+
+fn find_file_recursive(dir: &Path, target_name: &str) -> Option<PathBuf> {
+    let entries = fs::read_dir(dir).ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_file() {
+            if path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case(target_name))
+            {
+                return Some(path);
+            }
+        } else if path.is_dir() {
+            if let Some(found) = find_file_recursive(&path, target_name) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+fn download_vbcable_zip(zip_path: &Path) -> Result<(), (String, Option<String>)> {
+    const URLS: &[&str] = &[
+        "https://download.vb-audio.com/Download_CABLE/VBCABLE_Driver_Pack46.zip",
+        "https://download.vb-audio.com/Download_CABLE/VBCABLE_Driver_Pack45.zip",
+        "https://download.vb-audio.com/Download_CABLE/VBCABLE_Driver_Pack43.zip",
+    ];
+
+    let tmp_path = zip_path.with_extension("zip.part");
+    let mut last_err = String::new();
+
+    for url in URLS {
+        let _ = fs::remove_file(&tmp_path);
+        vc_core::log_info("vbcable", format!("Скачивание {}", url));
+        let mut cmd = Command::new("curl.exe");
+        cmd.args([
+            "--fail",
+            "--location",
+            "--silent",
+            "--show-error",
+            "--max-time",
+            "60",
+            "--user-agent",
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
+            "--output",
+        ])
+        .arg(&tmp_path)
+        .arg(url);
+        #[cfg(windows)]
+        {
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+
+        match cmd.output() {
+            Ok(out) if out.status.success() => {
+                let size = fs::metadata(&tmp_path).map(|m| m.len()).unwrap_or(0);
+                if size > 200_000 {
+                    fs::rename(&tmp_path, zip_path).map_err(|e| {
+                        (
+                            "Не удалось сохранить скачанный архив VB-Cable.".to_string(),
+                            Some(e.to_string()),
+                        )
+                    })?;
+                    vc_core::log_info("vbcable", format!("Архив VB-Cable скачан ({} байт)", size));
+                    return Ok(());
+                }
+                last_err = format!("Слишком маленький файл ({} байт)", size);
+            }
+            Ok(out) => {
+                last_err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                vc_core::log_warn("vbcable", format!("Не удалось скачать {}: {}", url, last_err));
+            }
+            Err(e) => {
+                last_err = e.to_string();
+                vc_core::log_warn("vbcable", format!("Ошибка запуска curl.exe: {}", last_err));
+            }
+        }
+    }
+
+    let _ = fs::remove_file(&tmp_path);
+    Err((
+        "Не удалось скачать VB-Cable с сайта vb-audio.com (нет доступа к серверу).".to_string(),
+        Some(if last_err.is_empty() {
+            "Скачайте актуальный VBCABLE_Driver_Pack*.zip вручную с https://vb-audio.com/Cable/ и нажмите «Выбрать .zip / .exe вручную».".to_string()
+        } else {
+            last_err
+        }),
+    ))
+}
+
+fn safe_extract_zip_unprivileged(zip_path: &Path, dest_dir: &Path) -> Result<(), (String, Option<String>)> {
+    let ps = format!(
+        "$ErrorActionPreference = 'Stop'; \
+         Add-Type -AssemblyName System.IO.Compression.FileSystem; \
+         $destFull = [System.IO.Path]::GetFullPath('{dest}'); \
+         if (-not $destFull.EndsWith([System.IO.Path]::DirectorySeparatorChar)) {{ $destFull += [System.IO.Path]::DirectorySeparatorChar }}; \
+         $zip = [System.IO.Compression.ZipFile]::OpenRead('{zip}'); \
+         try {{ \
+           foreach ($e in $zip.Entries) {{ \
+             if ([string]::IsNullOrEmpty($e.Name)) {{ continue }}; \
+             $outPath = [System.IO.Path]::GetFullPath((Join-Path $destFull $e.FullName)); \
+             if (-not $outPath.StartsWith($destFull, [System.StringComparison]::OrdinalIgnoreCase)) {{ \
+               throw ('Zip-Slip blocked: ' + $e.FullName) \
+             }}; \
+             $parent = [System.IO.Path]::GetDirectoryName($outPath); \
+             if ($parent) {{ [System.IO.Directory]::CreateDirectory($parent) | Out-Null }}; \
+             [System.IO.Compression.ZipFileExtensions]::ExtractToFile($e, $outPath, $true) \
+           }} \
+         }} finally {{ $zip.Dispose() }}",
+        dest = ps_single_quote(&dest_dir.display().to_string()),
+        zip = ps_single_quote(&zip_path.display().to_string()),
+    );
+
+    let mut cmd = Command::new("powershell.exe");
+    cmd.args(["-NoProfile", "-Command", &ps]);
+    #[cfg(windows)]
+    {
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let out = cmd.output().map_err(|e| {
+        (
+            "Не удалось распаковать архив VB-Cable.".to_string(),
+            Some(e.to_string()),
+        )
+    })?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err((
+            "Ошибка безопасной распаковки архива VB-Cable.".to_string(),
+            Some(stderr),
+        ));
+    }
+    Ok(())
+}
+
+fn verify_vbcable_signature(setup_exe: &Path) -> Result<(), (String, Option<String>)> {
+    let ps = format!(
+        "$ErrorActionPreference = 'Stop'; \
+         $sig = Get-AuthenticodeSignature -FilePath '{exe}'; \
+         $subj = if ($sig.SignerCertificate) {{ $sig.SignerCertificate.Subject }} else {{ '' }}; \
+         $tp = if ($sig.SignerCertificate) {{ $sig.SignerCertificate.Thumbprint }} else {{ '' }}; \
+         $okPub = ($subj -match '(^|,\\s*)CN=[^,]*BUREL VINCENT') -or ($subj -match '(^|,\\s*)O=[^,]*VB-Audio'); \
+         if ($sig.Status -eq 'Valid' -and $okPub) {{ \
+           Write-Output ('OK|' + $tp + '|' + $subj); exit 0 \
+         }} else {{ \
+           Write-Output ('BAD|' + $sig.Status + '|' + $subj); exit 1 \
+         }}",
+        exe = ps_single_quote(&setup_exe.display().to_string()),
+    );
+
+    let mut cmd = Command::new("powershell.exe");
+    cmd.args(["-NoProfile", "-Command", &ps]);
+    #[cfg(windows)]
+    {
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let out = cmd.output().map_err(|e| {
+        (
+            "Не удалось проверить цифровую подпись установщика VB-Cable.".to_string(),
+            Some(e.to_string()),
+        )
+    })?;
+    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if out.status.success() && stdout.starts_with("OK|") {
+        vc_core::log_info("vbcable", format!("Authenticode OK: {}", stdout));
+        Ok(())
+    } else {
+        vc_core::log_warn("vbcable", format!("Authenticode REJECTED: {}", stdout));
+        Err((
+            "Проверка цифровой подписи установщика VB-Cable не пройдена — запуск заблокирован.".to_string(),
+            Some(format!(
+                "Ожидается действительная подпись разработчика VB-Audio (BUREL VINCENT). Детали: {}",
+                stdout
+            )),
+        ))
+    }
+}
+
+#[cfg(windows)]
+fn run_elevated_exe(exe: &Path, args: &str, work_dir: &Path) -> Result<i32, (String, Option<String>)> {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+
+    const SEE_MASK_NOCLOSEPROCESS: u32 = 0x0000_0040;
+    const SW_HIDE: i32 = 0;
+    const INFINITE: u32 = 0xFFFF_FFFF;
+    const ERROR_CANCELLED: u32 = 1223;
+
+    #[repr(C)]
+    struct ShellExecuteInfoW {
+        cb_size: u32,
+        f_mask: u32,
+        hwnd: *mut c_void,
+        lp_verb: *const u16,
+        lp_file: *const u16,
+        lp_parameters: *const u16,
+        lp_directory: *const u16,
+        n_show: i32,
+        h_inst_app: *mut c_void,
+        lp_id_list: *mut c_void,
+        lp_class: *const u16,
+        hkey_class: *mut c_void,
+        dw_hot_key: u32,
+        h_icon_or_monitor: *mut c_void,
+        h_process: isize,
+    }
+
+    #[link(name = "shell32")]
+    extern "system" {
+        fn ShellExecuteExW(p_exec_info: *mut ShellExecuteInfoW) -> i32;
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn WaitForSingleObject(h_handle: isize, dw_milliseconds: u32) -> u32;
+        fn GetExitCodeProcess(h_process: isize, lp_exit_code: *mut u32) -> i32;
+        fn CloseHandle(h_object: isize) -> i32;
+        fn GetLastError() -> u32;
+    }
+
+    fn to_wide(s: &std::ffi::OsStr) -> Vec<u16> {
+        s.encode_wide().chain(std::iter::once(0)).collect()
+    }
+
+    let verb_w = to_wide(std::ffi::OsStr::new("runas"));
+    let file_w = to_wide(exe.as_os_str());
+    let params_w = to_wide(std::ffi::OsStr::new(args));
+    let dir_w = to_wide(work_dir.as_os_str());
+
+    let mut info = ShellExecuteInfoW {
+        cb_size: std::mem::size_of::<ShellExecuteInfoW>() as u32,
+        f_mask: SEE_MASK_NOCLOSEPROCESS,
+        hwnd: std::ptr::null_mut(),
+        lp_verb: verb_w.as_ptr(),
+        lp_file: file_w.as_ptr(),
+        lp_parameters: params_w.as_ptr(),
+        lp_directory: dir_w.as_ptr(),
+        n_show: SW_HIDE,
+        h_inst_app: std::ptr::null_mut(),
+        lp_id_list: std::ptr::null_mut(),
+        lp_class: std::ptr::null(),
+        hkey_class: std::ptr::null_mut(),
+        dw_hot_key: 0,
+        h_icon_or_monitor: std::ptr::null_mut(),
+        h_process: 0,
+    };
+
+    let ok = unsafe { ShellExecuteExW(&mut info) };
+    if ok == 0 {
+        let err = unsafe { GetLastError() };
+        if err == ERROR_CANCELLED {
+            return Ok(1223);
+        }
+        return Err((
+            "Не удалось запустить установщик VB-Cable от имени администратора.".to_string(),
+            Some(format!("ShellExecuteExW Win32 error {}", err)),
+        ));
+    }
+
+    let mut exit_code: u32 = 0;
+    if info.h_process != 0 {
+        unsafe {
+            WaitForSingleObject(info.h_process, INFINITE);
+            GetExitCodeProcess(info.h_process, &mut exit_code);
+            CloseHandle(info.h_process);
+        }
+    }
+    Ok(exit_code as i32)
+}
+
+#[cfg(not(windows))]
+fn run_elevated_exe(_exe: &Path, _args: &str, _work_dir: &Path) -> Result<i32, (String, Option<String>)> {
+    Err((
+        "Установка VB-Cable поддерживается только на Windows.".to_string(),
+        None,
+    ))
 }

@@ -1761,15 +1761,39 @@ impl VoiceProcessor for RvcVoiceProcessor {
     }
 }
 
+fn join_with_timeout(
+    handle: std::thread::JoinHandle<()>,
+    name: &str,
+    timeout: std::time::Duration,
+) {
+    let deadline = std::time::Instant::now() + timeout;
+    while !handle.is_finished() {
+        if std::time::Instant::now() >= deadline {
+            vc_core::log_warn(
+                "rvc-engine",
+                format!(
+                    "Поток '{}' не завершился за {} мс — отсоединяем, чтобы не блокировать выход.",
+                    name,
+                    timeout.as_millis()
+                ),
+            );
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(15));
+    }
+    let _ = handle.join();
+}
+
 impl Drop for RvcVoiceProcessor {
     fn drop(&mut self) {
         self.generation.fetch_add(1, Ordering::AcqRel);
         self.s1_tx.take();
+        let timeout = std::time::Duration::from_millis(1500);
         if let Some(h1) = self.worker_s1.take() {
-            let _ = h1.join();
+            join_with_timeout(h1, "rvc-s1", timeout);
         }
         if let Some(h2) = self.worker_s2.take() {
-            let _ = h2.join();
+            join_with_timeout(h2, "rvc-s2", timeout);
         }
     }
 }
