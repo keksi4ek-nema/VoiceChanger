@@ -1,4 +1,5 @@
-use std::path::PathBuf;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
 use crate::addons::read_pipe_lines_lossy;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -30,6 +31,29 @@ pub struct ConverterRequest {
     pub pitch_semitones: i32,
     pub use_fp16: bool,
     pub allow_unsafe_pickle: bool,
+}
+
+fn build_converter_args(req: &ConverterRequest, script: &Path) -> Vec<OsString> {
+    let mut args: Vec<OsString> = vec![
+        script.as_os_str().to_os_string(),
+        OsString::from("--pth"),
+        req.pth_path.as_os_str().to_os_string(),
+        OsString::from("--id"),
+        OsString::from(&req.voice_id),
+        OsString::from("--name"),
+        OsString::from(&req.voice_name),
+        OsString::from("--pitch"),
+        OsString::from(req.pitch_semitones.to_string()),
+        OsString::from("--register"),
+    ];
+    if let Some(ref idx) = req.index_path {
+        args.push(OsString::from("--index"));
+        args.push(idx.as_os_str().to_os_string());
+    }
+    if !req.use_fp16 {
+        args.push(OsString::from("--no-fp16"));
+    }
+    args
 }
 
 pub fn spawn_rvc_converter(req: ConverterRequest, state: Arc<Mutex<ConverterJobState>>) {
@@ -72,21 +96,7 @@ pub fn spawn_rvc_converter(req: ConverterRequest, state: Arc<Mutex<ConverterJobS
 
             let mut cmd = Command::new(&py);
             cmd.current_dir(&req.root_dir)
-                .arg(&script)
-                .arg("--pth")
-                .arg(&req.pth_path)
-                .arg("--id")
-                .arg(&req.voice_id)
-                .arg("--name")
-                .arg(&req.voice_name)
-                .arg("--pitch")
-                .arg(req.pitch_semitones.to_string());
-            if let Some(ref idx) = req.index_path {
-                cmd.arg("--index").arg(idx);
-            }
-            if req.use_fp16 {
-                cmd.arg("--fp16");
-            }
+                .args(build_converter_args(&req, &script));
             if req.allow_unsafe_pickle {
                 cmd.env("VC_ALLOW_UNSAFE_PICKLE", "1");
             } else {
@@ -207,5 +217,45 @@ pub fn spawn_rvc_converter(req: ConverterRequest, state: Arc<Mutex<ConverterJobS
         st.running = false;
         st.finished_ok = Some(false);
         st.logs.push(msg);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_build_converter_args_flags() {
+        let script = Path::new("tools/rvc-converter/convert.py");
+        let base_req = ConverterRequest {
+            root_dir: PathBuf::from("."),
+            pth_path: PathBuf::from("voice.pth"),
+            index_path: Some(PathBuf::from("voice.index")),
+            voice_id: "test_voice".to_string(),
+            voice_name: "Test Voice".to_string(),
+            pitch_semitones: 0,
+            use_fp16: true,
+            allow_unsafe_pickle: false,
+        };
+
+        let args_fp16: Vec<String> = build_converter_args(&base_req, script)
+            .into_iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(args_fp16.contains(&"--register".to_string()));
+        assert!(args_fp16.contains(&"--index".to_string()));
+        assert!(!args_fp16.contains(&"--fp16".to_string()));
+        assert!(!args_fp16.contains(&"--no-fp16".to_string()));
+
+        let mut no_fp16_req = base_req;
+        no_fp16_req.use_fp16 = false;
+        no_fp16_req.index_path = None;
+        let args_fp32: Vec<String> = build_converter_args(&no_fp16_req, script)
+            .into_iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(args_fp32.contains(&"--register".to_string()));
+        assert!(args_fp32.contains(&"--no-fp16".to_string()));
+        assert!(!args_fp32.contains(&"--index".to_string()));
     }
 }
