@@ -1038,6 +1038,15 @@ fn run_cmd_stream_logs(
     Ok(())
 }
 
+fn is_legacy_converter_requirements(txt: &str) -> bool {
+    txt.contains("<1.18")
+        || txt.contains("<1.21")
+        || txt.contains("<1.10")
+        || txt.contains("<2.7")
+        || txt.contains("<0.30")
+        || txt.contains("onnxconverter-common")
+}
+
 fn install_converter_blocking(
     root_dir: &Path,
     converter_zip_url: Option<&str>,
@@ -1119,17 +1128,11 @@ fn install_converter_blocking(
         "PyYAML>=6.0.1",
     ];
 
-    // Старые архивы релиза содержали потолки версий под Python 3.10–3.12 (onnx<1.18, faiss-cpu<1.10),
-    // из-за которых установка падала или зависала на Python 3.13+. Автоматически обновляем такой файл.
+    // Старые архивы релиза содержали потолки версий под Python 3.10–3.12 (onnx>=1.16.0,<1.18.0 и т.д.),
+    // из-за которых установка падала на Python 3.13+. Автоматически обновляем такой файл.
     let use_req_file = if req_path.exists() {
         match fs::read_to_string(&req_path) {
-            Ok(txt)
-                if txt.contains("onnx<1.18")
-                    || txt.contains("onnxruntime<1.21")
-                    || txt.contains("faiss-cpu<1.10")
-                    || txt.contains("torch<2.7")
-                    || txt.contains("huggingface-hub<0.30") =>
-            {
+            Ok(txt) if is_legacy_converter_requirements(&txt) => {
                 push_job_log(
                     state,
                     "Обновление устаревшего requirements.txt для совместимости с Python 3.10–3.13+...",
@@ -1156,6 +1159,7 @@ fn install_converter_blocking(
             "install",
             "--disable-pip-version-check",
             "--prefer-binary",
+            "--only-binary=torch,numpy,onnx,onnxruntime,faiss-cpu",
         ])
         .current_dir(&conv_dir);
     if use_req_file {
@@ -1252,7 +1256,15 @@ pub fn import_ready_onnx_voice(
 
 #[cfg(test)]
 mod pipe_reader_tests {
-    use super::read_pipe_lines_lossy;
+    use super::{is_legacy_converter_requirements, read_pipe_lines_lossy};
+
+    #[test]
+    fn test_is_legacy_converter_requirements_detects_old_release_pins() {
+        let old_req = "torch>=2.2.2,<2.7.0\nnumpy>=1.26.4,<2.2.0\nonnx>=1.16.0,<1.18.0\n";
+        assert!(is_legacy_converter_requirements(old_req));
+        let new_req = "torch>=2.6.0\nnumpy>=1.26.4,<3.0.0\nonnx>=1.18.0\nonnxruntime>=1.20.0\n";
+        assert!(!is_legacy_converter_requirements(new_req));
+    }
 
     #[test]
     fn test_read_pipe_lines_lossy_handles_cp1251_without_stopping() {
