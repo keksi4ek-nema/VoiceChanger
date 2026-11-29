@@ -309,6 +309,7 @@ def main() -> None:
     parser.add_argument("--gain-db", type=float, default=0.0, help="Коррекция громкости в дБ")
     parser.add_argument("--index-rate", type=float, default=0.5, help="Вес индекса .vcidx (0.0..1.0)")
     parser.add_argument("--out-dir", default=None, help="Папка вывода (по умолчанию models/voices)")
+    parser.add_argument("--fp16", action="store_true", help="Создать FP16 версию для GPU (включено по умолчанию)")
     parser.add_argument("--no-fp16", action="store_true", help="Не создавать FP16 версию для GPU")
     parser.add_argument("--register", action="store_true", help="Автоматически добавить голос в config/voices.yaml")
     args = parser.parse_args()

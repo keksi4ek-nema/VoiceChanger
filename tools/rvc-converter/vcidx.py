@@ -134,10 +134,30 @@ def read_vcidx(path: Path) -> Tuple[Dict[str, int], Optional[np.ndarray], Option
     return meta, centroids, offsets, vectors
 
 
+def _read_faiss_index_unicode_safe(index_path: Path):
+    """Читает FAISS-индекс через Python Unicode WinAPI, избегая бага C++ fopen() на кириллических путях Windows."""
+    import faiss
+
+    p = Path(index_path)
+    if hasattr(faiss, "deserialize_index"):
+        size = p.stat().st_size
+        buf = np.empty(size, dtype=np.uint8)
+        mv = memoryview(buf)
+        with open(p, "rb") as f:
+            pos = 0
+            while pos < size:
+                n = f.readinto(mv[pos:])
+                if not n:
+                    break
+                pos += n
+        return faiss.deserialize_index(buf[:pos])
+    return faiss.read_index(str(p))
+
+
 def convert_faiss_index_to_vcidx(index_path: Path, output_path: Path) -> Dict[str, int]:
     import faiss  # импортируется лениво, чтобы не мешать тестам без faiss
 
-    index = faiss.read_index(str(index_path))
+    index = _read_faiss_index_unicode_safe(index_path)
     ntotal = int(index.ntotal)
     dim = int(index.d)
     if ntotal <= 0:
