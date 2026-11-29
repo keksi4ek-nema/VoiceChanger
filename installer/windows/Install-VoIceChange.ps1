@@ -76,7 +76,7 @@ public static class VcMciRecorder {
 }
 
 $AppName      = "VoIceChange Manager"
-$AppVersion   = "1.0.0"
+$AppVersion   = "1.1.0"
 $Publisher    = "keksi4ek-nema"
 $RepoUrl      = "https://github.com/keksi4ek-nema/VoiceChanger"
 $ConvZipUrl   = "https://github.com/keksi4ek-nema/VoiceChanger/releases/download/v1.0.0/rvc-converter-addon-v1.zip"

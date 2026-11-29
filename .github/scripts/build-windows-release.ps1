@@ -6,7 +6,7 @@
   чтобы не нарушать строгую проверку SHA-256 в catalog/voices_catalog.json.
 #>
 param(
-    [string]$Version = "1.0.0",
+    [string]$Version = "1.1.0",
     [string]$OutDir = "dist",
     [switch]$SkipBuild,
     [switch]$SkipInno
