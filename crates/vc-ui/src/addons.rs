@@ -172,11 +172,14 @@ impl ConverterAddonStatus {
 pub fn check_converter_status(root_dir: &Path, python_available: bool) -> ConverterAddonStatus {
     let conv_dir = root_dir.join("tools").join("rvc-converter");
     let scripts_present = conv_dir.join("convert.py").exists();
-    let venv_present = conv_dir
-        .join("venv")
-        .join("Scripts")
-        .join("python.exe")
-        .exists();
+    let venv_dir = conv_dir.join("venv");
+    let venv_py_exists = venv_dir.join("Scripts").join("python.exe").exists();
+    let site_pkgs = venv_dir.join("Lib").join("site-packages");
+    let deps_present = venv_dir.join(".vc_deps_ok").is_file()
+        || (site_pkgs.join("torch").is_dir()
+            && site_pkgs.join("onnx").is_dir()
+            && site_pkgs.join("onnxruntime").is_dir());
+    let venv_present = venv_py_exists && deps_present;
     ConverterAddonStatus {
         scripts_present,
         venv_present,
@@ -943,12 +946,39 @@ pub fn spawn_install_converter_addon(
     }
 }
 
+/// Построчно читает stdout/stderr дочернего процесса в байтах без обрыва канала на cp1251/не-UTF-8.
+pub(crate) fn read_pipe_lines_lossy<R: std::io::Read, F: FnMut(String)>(reader: R, mut on_line: F) {
+    let mut br = BufReader::new(reader);
+    let mut buf = Vec::with_capacity(256);
+    loop {
+        buf.clear();
+        match br.read_until(b'\n', &mut buf) {
+            Ok(0) => break,
+            Ok(_) => {
+                let raw = String::from_utf8_lossy(&buf);
+                let cleaned = raw.trim_end_matches(&['\r', '\n'][..]);
+                let display = cleaned
+                    .rsplit('\r')
+                    .find(|s| !s.trim().is_empty())
+                    .unwrap_or(cleaned);
+                on_line(display.to_string());
+            }
+            Err(_) => break,
+        }
+    }
+}
+
 fn run_cmd_stream_logs(
     mut cmd: Command,
     state: &Arc<Mutex<AddonJobState>>,
     step_label: &str,
 ) -> Result<(), String> {
-    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    // Гарантируем UTF-8 и немедленный вывод для Python/pip даже при кириллице в пути профиля Windows
+    cmd.env("PYTHONUTF8", "1")
+        .env("PYTHONIOENCODING", "utf-8:replace")
+        .env("PYTHONUNBUFFERED", "1")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     #[cfg(windows)]
     {
         cmd.creation_flags(CREATE_NO_WINDOW);
@@ -962,10 +992,10 @@ fn run_cmd_stream_logs(
         std::thread::spawn(move || {
             let mut primary_err = String::new();
             let mut fallback_err = String::new();
-            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+            read_pipe_lines_lossy(stderr, |line| {
                 let trimmed = line.trim();
                 if trimmed.is_empty() {
-                    continue;
+                    return;
                 }
                 push_job_log(&state_err, format!("[stderr] {}", line));
                 let lower = trimmed.to_ascii_lowercase();
@@ -977,7 +1007,7 @@ fn run_cmd_stream_logs(
                 } else if !is_notice {
                     fallback_err = trimmed.to_string();
                 }
-            }
+            });
             if !primary_err.is_empty() {
                 primary_err
             } else {
@@ -987,11 +1017,11 @@ fn run_cmd_stream_logs(
     });
 
     if let Some(stdout) = child.stdout.take() {
-        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+        read_pipe_lines_lossy(stdout, |line| {
             if !line.trim().is_empty() {
                 push_job_log(state, line);
             }
-        }
+        });
     }
 
     let last_err = stderr_handle
@@ -1037,9 +1067,9 @@ fn install_converter_blocking(
         }
     }
 
-    // 2. Ищем системный Python 3 (3.10–3.12)
+    // 2. Ищем системный Python 3 (3.10–3.13)
     let (py_exe, py_args) = detect_system_python().ok_or_else(|| {
-        "На ПК не найден Python 3. Установите Python 3.10–3.12 с python.org (с галочкой «Add to PATH») и повторите установку."
+        "На ПК не найден Python 3. Установите Python 3.10–3.13 с python.org (с галочкой «Add to PATH») и повторите установку."
             .to_string()
     })?;
 
@@ -1058,6 +1088,8 @@ fn install_converter_blocking(
     }
 
     // 4. Устанавливаем зависимости внутрь venv
+    let deps_marker = venv_dir.join(".vc_deps_ok");
+    let _ = fs::remove_file(&deps_marker);
     let req_path = conv_dir.join("requirements.txt");
     push_job_log(
         state,
@@ -1132,6 +1164,7 @@ fn install_converter_blocking(
         inst_cmd.args(CONVERTER_PACKAGES);
     }
     run_cmd_stream_logs(inst_cmd, state, "Установка зависимостей конвертера")?;
+    let _ = fs::write(&deps_marker, "ok\n");
     Ok(())
 }
 
@@ -1215,4 +1248,29 @@ pub fn import_ready_onnx_voice(
         format!("Импортирован готовый ONNX-голос '{}' ({})", profile.name, clean_id),
     );
     Ok(profile)
+}
+
+#[cfg(test)]
+mod pipe_reader_tests {
+    use super::read_pipe_lines_lossy;
+
+    #[test]
+    fn test_read_pipe_lines_lossy_handles_cp1251_without_stopping() {
+        // Байты cp1251 слова «Стас» (0xD1 0xF2 0xE0 0xF1) не являются валидным UTF-8,
+        // но чтение канала обязано продолжиться до конца без обрыва pipe.
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"Using C:\\Users\\");
+        raw.extend_from_slice(&[0xD1, 0xF2, 0xE0, 0xF1]);
+        raw.extend_from_slice(b"\\venv\r\n");
+        raw.extend_from_slice(b"progress 10%\rprogress 100%\r\n");
+        raw.extend_from_slice(b"Successfully installed torch\n");
+
+        let mut lines = Vec::new();
+        read_pipe_lines_lossy(raw.as_slice(), |l| lines.push(l));
+
+        assert_eq!(lines.len(), 3);
+        assert!(lines[0].starts_with("Using C:\\Users\\"));
+        assert_eq!(lines[1], "progress 100%");
+        assert_eq!(lines[2], "Successfully installed torch");
+    }
 }
