@@ -1253,6 +1253,7 @@ pub struct RvcVoiceProcessor {
     last_active_at: Instant,
     current_sr: u32,
     input_stream_accum: Vec<f32>,
+    pending_seed_context: Option<Vec<f32>>,
     output_fifo: VecDeque<f32>,
     last_out_sample: f32,
     recover_fade_rem: usize,
@@ -1595,6 +1596,7 @@ impl RvcVoiceProcessor {
             last_active_at: Instant::now(),
             current_sr: 48_000,
             input_stream_accum: Vec::with_capacity(16_384),
+            pending_seed_context: None,
             output_fifo: VecDeque::with_capacity(65_536),
             last_out_sample: 0.0,
             recover_fade_rem: 0,
@@ -1732,7 +1734,7 @@ impl VoiceProcessor for RvcVoiceProcessor {
                 let _ = tx.send(Stage1Job {
                     generation: cur_gen,
                     block_mono: if overloaded { Vec::new() } else { block_mono },
-                    seed_context_mono: None,
+                    seed_context_mono: self.pending_seed_context.take(),
                     stream_sr: sr,
                     force_silent: overloaded,
                 });
@@ -1794,6 +1796,7 @@ impl VoiceProcessor for RvcVoiceProcessor {
         let was_long_idle = self.last_active_at.elapsed() >= std::time::Duration::from_secs(20);
         self.generation.fetch_add(1, Ordering::AcqRel);
         self.input_stream_accum.clear();
+        self.pending_seed_context = None;
         self.last_out_sample = 0.0;
         self.recover_fade_rem = 0;
         self.clean_voice_blocks = 0;
@@ -1811,8 +1814,15 @@ impl VoiceProcessor for RvcVoiceProcessor {
         let sr = sample_rate.max(8_000);
         self.current_sr = sr;
         let was_long_idle = self.last_active_at.elapsed() >= std::time::Duration::from_secs(20);
-        let new_gen = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
+        self.generation.fetch_add(1, Ordering::AcqRel);
         self.input_stream_accum.clear();
+        // Используем историю микрофона только как акустический контекст для первого НОВОГО блока:
+        // не синтезируем уже прозвучавший в Bypass кусок заново, чтобы не было дубля слога.
+        self.pending_seed_context = if recent_mono.is_empty() {
+            None
+        } else {
+            Some(recent_mono.to_vec())
+        };
         self.last_out_sample = 0.0;
         self.recover_fade_rem = 0;
         self.clean_voice_blocks = 0;
@@ -1821,33 +1831,8 @@ impl VoiceProcessor for RvcVoiceProcessor {
         self.last_active_at = Instant::now();
         while self.res_rx.try_recv().is_ok() {}
 
-        let block_samples = ((sr as usize) * (self.block_ms as usize)) / 1000;
         let extra_cold_ms = if was_long_idle { 100.0 } else { 0.0 };
-
-        if recent_mono.len() >= block_samples && self.s1_tx.is_some() {
-            // Разделяем историю: предшествующий контекст -> seed_context_mono, последний блок -> сразу в инференс!
-            let split = recent_mono.len() - block_samples;
-            let seed_ctx = recent_mono[..split].to_vec();
-            let first_block = recent_mono[split..].to_vec();
-            if let Some(ref tx) = self.s1_tx {
-                self.pending_s1.fetch_add(1, Ordering::AcqRel);
-                let _ = tx.send(Stage1Job {
-                    generation: new_gen,
-                    block_mono: first_block,
-                    seed_context_mono: if seed_ctx.is_empty() { None } else { Some(seed_ctx) },
-                    stream_sr: sr,
-                    force_silent: false,
-                });
-            }
-            // Первый блок уже в работе — сокращаем тихий preroll на целый block_ms!
-            self.output_fifo.clear();
-            let warm_preroll_ms = self.dynamic_cushion_ms + extra_cold_ms;
-            let preroll = (((sr as f32) * warm_preroll_ms) / 1000.0).round() as usize;
-            self.output_fifo
-                .extend(std::iter::repeat_n(0.0f32, preroll));
-        } else {
-            self.prefill_jitter_buffer(sr, extra_cold_ms);
-        }
+        self.prefill_jitter_buffer(sr, extra_cold_ms);
     }
 
     fn backend_label(&self) -> &'static str {
