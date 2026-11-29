@@ -74,6 +74,22 @@ if ([string]::IsNullOrWhiteSpace($ResolvedDir)) {
     return
 }
 $InstallDir = $ResolvedDir
+$LocalDataDir = Join-Path $env:LOCALAPPDATA "VoIceChange"
+$DataDir = if ((Test-Path (Join-Path $InstallDir "portable.txt")) -or (Test-Path (Join-Path $InstallDir "config"))) {
+    $InstallDir
+} elseif (Test-Path $LocalDataDir) {
+    $LocalDataDir
+} else {
+    $InstallDir
+}
+
+function Resolve-DataSubPath([string]$RelPath) {
+    $pData = Join-Path $DataDir $RelPath
+    if (Test-Path $pData) { return $pData }
+    $pInst = Join-Path $InstallDir $RelPath
+    if (Test-Path $pInst) { return $pInst }
+    return $pData
+}
 
 $DocsDir = [Environment]::GetFolderPath("MyDocuments")
 $BackupPreviewDir = Join-Path $DocsDir ("VoIceChange_Backup_" + (Get-Date).ToString("yyyyMMdd_HHmm"))
@@ -290,14 +306,17 @@ $TxtAdvanced.Text = @"
 Папка установленного приложения:
   $InstallDir
 
+Папка пользовательских данных:
+  $DataDir
+
 Папка резервной копии (если выбрано сохранение):
   $BackupPreviewDir
 
 Полные пути сохраняемых данных:
-  • Образцы голоса:  $(Join-Path $InstallDir 'config\studio_samples')
-  • Модели голосов:  $(Join-Path $InstallDir 'models\voices')  и  $(Join-Path $InstallDir 'assets\icons')
-  • Настройки YAML:  $(Join-Path $InstallDir 'config\app.yaml'), templates.yaml, voices.yaml
-  • Движок RVC:      $(Join-Path $InstallDir 'models\base')
+  • Образцы голоса:  $(Resolve-DataSubPath 'config\studio_samples')
+  • Модели голосов:  $(Resolve-DataSubPath 'models\voices')  и  $(Resolve-DataSubPath 'assets\icons')
+  • Настройки YAML:  $(Resolve-DataSubPath 'config\app.yaml'), templates.yaml, voices.yaml
+  • Движок RVC:      $(Resolve-DataSubPath 'models\base')
 
 Как удалить сторонний драйвер VB-Audio Virtual Cable (если он больше не нужен):
   VB-CABLE не удаляется автоматически, так как может использоваться другими программами.
@@ -362,43 +381,48 @@ $BtnRemove.Add_Click({
             $backupRoot = Join-Path $DocsDir "VoIceChange_Backup_$stamp"
             Set-UninstallProgress "Сохранение выбранных данных в папку «Документы»..." 35
 
-            if ($ChkKeepTests.Checked -and (Test-Path (Join-Path $InstallDir "config\studio_samples"))) {
+            $srcSamples = Resolve-DataSubPath "config\studio_samples"
+            if ($ChkKeepTests.Checked -and (Test-Path $srcSamples)) {
                 $d = Join-Path $backupRoot "config\studio_samples"
                 New-Item -ItemType Directory -Force -Path $d | Out-Null
-                Copy-Item -Path (Join-Path $InstallDir "config\studio_samples\*") -Destination $d -Recurse -Force -ErrorAction SilentlyContinue
+                Copy-Item -Path (Join-Path $srcSamples "*") -Destination $d -Recurse -Force -ErrorAction SilentlyContinue
             }
             Set-UninstallProgress "Сохранение моделей голосов..." 48
             if ($ChkKeepVoices.Checked) {
-                if (Test-Path (Join-Path $InstallDir "models\voices")) {
+                $srcVoices = Resolve-DataSubPath "models\voices"
+                if (Test-Path $srcVoices) {
                     $d = Join-Path $backupRoot "models\voices"
                     New-Item -ItemType Directory -Force -Path $d | Out-Null
-                    Copy-Item -Path (Join-Path $InstallDir "models\voices\*") -Destination $d -Recurse -Force -ErrorAction SilentlyContinue
+                    Copy-Item -Path (Join-Path $srcVoices "*") -Destination $d -Recurse -Force -ErrorAction SilentlyContinue
                 }
-                if (Test-Path (Join-Path $InstallDir "assets\icons")) {
+                $srcIcons = Resolve-DataSubPath "assets\icons"
+                if (Test-Path $srcIcons) {
                     $d = Join-Path $backupRoot "assets\icons"
                     New-Item -ItemType Directory -Force -Path $d | Out-Null
-                    Get-ChildItem -Path (Join-Path $InstallDir "assets\icons") -File | Where-Object { $_.Name -notin @("app.ico", "uninstall.ico", "installer.ico") } | ForEach-Object {
+                    Get-ChildItem -Path $srcIcons -File | Where-Object { $_.Name -notin @("app.ico", "uninstall.ico", "installer.ico") } | ForEach-Object {
                         Copy-Item -Path $_.FullName -Destination (Join-Path $d $_.Name) -Force -ErrorAction SilentlyContinue
                     }
                 }
-                if (Test-Path (Join-Path $InstallDir "config\voices.yaml")) {
+                $srcVoicesYaml = Resolve-DataSubPath "config\voices.yaml"
+                if (Test-Path $srcVoicesYaml) {
                     New-Item -ItemType Directory -Force -Path (Join-Path $backupRoot "config") | Out-Null
-                    Copy-Item -Path (Join-Path $InstallDir "config\voices.yaml") -Destination (Join-Path $backupRoot "config\voices.yaml") -Force
+                    Copy-Item -Path $srcVoicesYaml -Destination (Join-Path $backupRoot "config\voices.yaml") -Force
                 }
             }
             Set-UninstallProgress "Сохранение настроек..." 58
             if ($ChkKeepSettings.Checked) {
                 New-Item -ItemType Directory -Force -Path (Join-Path $backupRoot "config") | Out-Null
                 foreach ($cf in @("app.yaml", "templates.yaml", "voices.yaml")) {
-                    $src = Join-Path $InstallDir "config\$cf"
+                    $src = Resolve-DataSubPath "config\$cf"
                     if (Test-Path $src) { Copy-Item -Path $src -Destination (Join-Path $backupRoot "config\$cf") -Force }
                 }
             }
-            if ($ChkKeepBase.Checked -and (Test-Path (Join-Path $InstallDir "models\base"))) {
+            $srcBase = Resolve-DataSubPath "models\base"
+            if ($ChkKeepBase.Checked -and (Test-Path $srcBase)) {
                 Set-UninstallProgress "Сохранение движка реалистичных голосов..." 68
                 $d = Join-Path $backupRoot "models\base"
                 New-Item -ItemType Directory -Force -Path $d | Out-Null
-                Copy-Item -Path (Join-Path $InstallDir "models\base\*") -Destination $d -Recurse -Force -ErrorAction SilentlyContinue
+                Copy-Item -Path (Join-Path $srcBase "*") -Destination $d -Recurse -Force -ErrorAction SilentlyContinue
             }
         }
 
@@ -433,6 +457,9 @@ $BtnRemove.Add_Click({
                 $_.Name -notin @("Uninstall-VoIceChange.ps1", "Uninstall-VoIceChange.bat", "Uninstall.bat", "Uninstall.exe")
             } | ForEach-Object {
                 Remove-Item -Path $_.FullName -Recurse -Force -ErrorAction SilentlyContinue
+            }
+            if ($DataDir -ne $InstallDir -and (Test-Path $DataDir)) {
+                Remove-Item -Path $DataDir -Recurse -Force -ErrorAction SilentlyContinue
             }
             $cleanupCmd = "/C ping 127.0.0.1 -n 3 >nul & rmdir /S /Q `"$InstallDir`""
             Start-Process -FilePath "cmd.exe" -ArgumentList $cleanupCmd -WindowStyle Hidden

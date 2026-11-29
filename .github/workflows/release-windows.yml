@@ -9,7 +9,7 @@ on:
       version:
         description: 'Version label for test build (e.g. 1.0.1-rc1)'
         required: false
-        default: '1.0.0-test'
+        default: '1.1.0-test'
 
 permissions:
   contents: write
@@ -30,7 +30,7 @@ jobs:
             $isTag = "true"
           } else {
             $ver = "${{ github.event.inputs.version }}".Trim()
-            if ([string]::IsNullOrWhiteSpace($ver)) { $ver = "1.0.0-test" }
+            if ([string]::IsNullOrWhiteSpace($ver)) { $ver = "1.1.0-test" }
             $isTag = "false"
           }
           "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
