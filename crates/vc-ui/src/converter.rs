@@ -1,5 +1,5 @@
-use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
+use crate::addons::read_pipe_lines_lossy;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -92,32 +92,76 @@ pub fn spawn_rvc_converter(req: ConverterRequest, state: Arc<Mutex<ConverterJobS
             } else {
                 cmd.env_remove("VC_ALLOW_UNSAFE_PICKLE");
             }
-            cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+            cmd.env("PYTHONUTF8", "1")
+                .env("PYTHONIOENCODING", "utf-8:replace")
+                .env("PYTHONUNBUFFERED", "1")
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
             #[cfg(windows)]
             {
                 cmd.creation_flags(CREATE_NO_WINDOW);
             }
 
+            let push_conv_log = |st_arc: &Arc<Mutex<ConverterJobState>>, msg: String| {
+                let mut st = st_arc.lock().unwrap_or_else(|e| e.into_inner());
+                st.logs.push(msg);
+                if st.logs.len() > 500 {
+                    let drain_n = st.logs.len() - 500;
+                    st.logs.drain(..drain_n);
+                }
+            };
+
             match cmd.spawn() {
                 Ok(mut child) => {
-                    let mut last_err_line = String::new();
-                    if let Some(stdout) = child.stdout.take() {
-                        let reader = BufReader::new(stdout);
-                        for line in reader.lines().map_while(Result::ok) {
-                            let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
-                            st.logs.push(line);
-                        }
-                    }
-                    if let Some(stderr) = child.stderr.take() {
-                        let reader = BufReader::new(stderr);
-                        for line in reader.lines().map_while(Result::ok) {
-                            if !line.trim().is_empty() {
-                                last_err_line = line.clone();
+                    let stderr_handle = child.stderr.take().map(|stderr| {
+                        let state_stderr = Arc::clone(&state);
+                        thread::spawn(move || {
+                            let mut primary_err = String::new();
+                            let mut fallback_err = String::new();
+                            read_pipe_lines_lossy(stderr, |line| {
+                                let trimmed = line.trim();
+                                if !trimmed.is_empty() {
+                                    let lower = trimmed.to_ascii_lowercase();
+                                    if lower.starts_with("error:")
+                                        || lower.contains("exception")
+                                        || lower.contains("traceback")
+                                        || lower.contains("runtimeerror")
+                                    {
+                                        primary_err = trimmed.to_string();
+                                    } else if !lower.starts_with("warning:")
+                                        && !lower.contains("userwarning")
+                                        && !lower.contains("futurewarning")
+                                    {
+                                        fallback_err = trimmed.to_string();
+                                    }
+                                    let mut st =
+                                        state_stderr.lock().unwrap_or_else(|e| e.into_inner());
+                                    st.logs.push(format!("[stderr] {}", line));
+                                    if st.logs.len() > 500 {
+                                        let drain_n = st.logs.len() - 500;
+                                        st.logs.drain(..drain_n);
+                                    }
+                                }
+                            });
+                            if !primary_err.is_empty() {
+                                primary_err
+                            } else {
+                                fallback_err
                             }
-                            let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
-                            st.logs.push(format!("[stderr] {}", line));
-                        }
+                        })
+                    });
+
+                    if let Some(stdout) = child.stdout.take() {
+                        read_pipe_lines_lossy(stdout, |line| {
+                            if !line.trim().is_empty() {
+                                push_conv_log(&state, line);
+                            }
+                        });
                     }
+
+                    let last_err_line = stderr_handle
+                        .and_then(|h| h.join().ok())
+                        .unwrap_or_default();
                     let ok = child.wait().map(|s| s.success()).unwrap_or(false);
                     if ok {
                         vc_core::log_info(
