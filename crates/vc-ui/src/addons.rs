@@ -957,6 +957,35 @@ fn run_cmd_stream_logs(
         .spawn()
         .map_err(|e| format!("{}: не удалось запустить процесс ({})", step_label, e))?;
 
+    let stderr_handle = child.stderr.take().map(|stderr| {
+        let state_err = Arc::clone(state);
+        std::thread::spawn(move || {
+            let mut primary_err = String::new();
+            let mut fallback_err = String::new();
+            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                push_job_log(&state_err, format!("[stderr] {}", line));
+                let lower = trimmed.to_ascii_lowercase();
+                let is_notice = lower.starts_with("[notice]")
+                    || lower.starts_with("warning:")
+                    || lower.contains("a new release of pip is available");
+                if lower.starts_with("error:") || lower.contains("no matching distribution") {
+                    primary_err = trimmed.to_string();
+                } else if !is_notice {
+                    fallback_err = trimmed.to_string();
+                }
+            }
+            if !primary_err.is_empty() {
+                primary_err
+            } else {
+                fallback_err
+            }
+        })
+    });
+
     if let Some(stdout) = child.stdout.take() {
         for line in BufReader::new(stdout).lines().map_while(Result::ok) {
             if !line.trim().is_empty() {
@@ -964,15 +993,10 @@ fn run_cmd_stream_logs(
             }
         }
     }
-    let mut last_err = String::new();
-    if let Some(stderr) = child.stderr.take() {
-        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-            if !line.trim().is_empty() {
-                last_err = line.clone();
-                push_job_log(state, format!("[stderr] {}", line));
-            }
-        }
-    }
+
+    let last_err = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
     let ok = child.wait().map(|s| s.success()).unwrap_or(false);
     if !ok {
         return Err(if last_err.is_empty() {
@@ -1041,26 +1065,71 @@ fn install_converter_blocking(
     );
     let mut pip_cmd = Command::new(&venv_py);
     pip_cmd
-        .args(["-m", "pip", "install", "--upgrade", "pip"])
+        .args([
+            "-m",
+            "pip",
+            "install",
+            "--disable-pip-version-check",
+            "--upgrade",
+            "pip",
+        ])
         .current_dir(&conv_dir);
     let _ = run_cmd_stream_logs(pip_cmd, state, "Обновление pip");
 
+    const CONVERTER_PACKAGES: &[&str] = &[
+        "torch>=2.6.0",
+        "numpy>=1.26.4,<3.0.0",
+        "onnx>=1.18.0",
+        "onnxruntime>=1.20.0",
+        "faiss-cpu>=1.8.0",
+        "transformers>=4.40.0",
+        "huggingface-hub>=0.23.0",
+        "PyYAML>=6.0.1",
+    ];
+
+    // Старые архивы релиза содержали потолки версий под Python 3.10–3.12 (onnx<1.18, faiss-cpu<1.10),
+    // из-за которых установка падала или зависала на Python 3.13+. Автоматически обновляем такой файл.
+    let use_req_file = if req_path.exists() {
+        match fs::read_to_string(&req_path) {
+            Ok(txt)
+                if txt.contains("onnx<1.18")
+                    || txt.contains("onnxruntime<1.21")
+                    || txt.contains("faiss-cpu<1.10")
+                    || txt.contains("torch<2.7")
+                    || txt.contains("huggingface-hub<0.30") =>
+            {
+                push_job_log(
+                    state,
+                    "Обновление устаревшего requirements.txt для совместимости с Python 3.10–3.13+...",
+                );
+                let updated = format!(
+                    "# Автообновлено для совместимости с Python 3.10-3.13+\n{}\n",
+                    CONVERTER_PACKAGES.join("\n")
+                );
+                let _ = fs::write(&req_path, updated);
+                false
+            }
+            Ok(_) => true,
+            Err(_) => false,
+        }
+    } else {
+        false
+    };
+
     let mut inst_cmd = Command::new(&venv_py);
-    inst_cmd.args(["-m", "pip", "install"]).current_dir(&conv_dir);
-    if req_path.exists() {
+    inst_cmd
+        .args([
+            "-m",
+            "pip",
+            "install",
+            "--disable-pip-version-check",
+            "--prefer-binary",
+        ])
+        .current_dir(&conv_dir);
+    if use_req_file {
         inst_cmd.arg("-r").arg(&req_path);
     } else {
-        inst_cmd.args([
-            "torch>=2.2.2,<2.7.0",
-            "numpy>=1.26.4,<2.2.0",
-            "onnx>=1.16.0,<1.18.0",
-            "onnxruntime>=1.19.2,<1.21.0",
-            "onnxconverter-common>=1.14.0,<1.15.0",
-            "faiss-cpu>=1.8.0,<1.10.0",
-            "transformers>=4.40.0,<4.50.0",
-            "huggingface-hub>=0.23.0,<0.30.0",
-            "PyYAML>=6.0.1,<6.1",
-        ]);
+        inst_cmd.args(CONVERTER_PACKAGES);
     }
     run_cmd_stream_logs(inst_cmd, state, "Установка зависимостей конвертера")?;
     Ok(())
