@@ -1,7 +1,10 @@
 ﻿#Requires -Version 5.1
 <#
-  Отдельный стабильный скрипт упаковки Windows-релиза для GitHub Actions.
-  Собирает только установщик приложения (ZIP + Inno Setup EXE, если доступен) и SHA256SUMS.txt.
+  Стабильный скрипт упаковки Windows-релиза для GitHub Actions и локальной сборки.
+  Собирает:
+    1) VoIceChange-v<Version>-win64-portable.zip (чистая portable-версия с portable.txt)
+    2) VoIceChange-Setup-<Version>-win64.exe (единый установщик Inno Setup 6)
+    3) SHA256SUMS.txt
   Архивы дополнений (rvc-converter-addon-v1.zip, voice-*.zip) НЕ пересобираются,
   чтобы не нарушать строгую проверку SHA-256 в catalog/voices_catalog.json.
 #>
@@ -13,10 +16,11 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+$Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 $Root = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 Set-Location $Root
 
-Write-Host "=== GitHub Release Build: VoIceChange Manager v$Version (Windows x64) ===" -ForegroundColor Cyan
+Write-Host "=== Windows Release Build: VoIceChange Manager v$Version (Windows x64) ===" -ForegroundColor Cyan
 
 if (-not $SkipBuild) {
     Write-Host "[1/4] Building vc-ui (--release --locked)..." -ForegroundColor Yellow
@@ -24,18 +28,17 @@ if (-not $SkipBuild) {
     if ($LASTEXITCODE -ne 0) { throw "cargo build --release -p vc-ui failed ($LASTEXITCODE)" }
 }
 
-$DistDir   = if ([System.IO.Path]::IsPathRooted($OutDir)) { $OutDir } else { Join-Path $Root $OutDir }
-$Staging   = Join-Path $DistDir "staging"
-$InstFiles = Join-Path $Staging "installer_files"
-$InstIcons = Join-Path $InstFiles "icons"
-$AppStage  = Join-Path $InstFiles "app"
+$DistDir    = if ([System.IO.Path]::IsPathRooted($OutDir)) { $OutDir } else { Join-Path $Root $OutDir }
+$Staging    = Join-Path $DistDir "staging"
+$InstFiles  = Join-Path $Staging "installer_files"
+$AppStage   = Join-Path $InstFiles "app"
+$PortStage  = Join-Path $Staging "portable"
 
 if (Test-Path $Staging) { Remove-Item -Path $Staging -Recurse -Force }
 New-Item -ItemType Directory -Force -Path $AppStage | Out-Null
 New-Item -ItemType Directory -Force -Path (Join-Path $AppStage "models\base") | Out-Null
-New-Item -ItemType Directory -Force -Path $InstIcons | Out-Null
 
-Write-Host "[2/4] Staging application files, ORT DLLs, catalog and GUI launchers..." -ForegroundColor Yellow
+Write-Host "[2/4] Staging application files, ORT DLLs, catalog and converter scripts..." -ForegroundColor Yellow
 
 $ExeSrc = Join-Path $Root "target\release\vc-ui.exe"
 if (-not (Test-Path $ExeSrc)) { throw "Missing compiled binary: $ExeSrc" }
@@ -79,47 +82,22 @@ if (Test-Path (Join-Path $ConvDir "convert.py")) {
         ForEach-Object { Copy-Item $_.FullName (Join-Path $ConvStage $_.Name) -Force }
 }
 
+Write-Host "[3/4] Packaging VoIceChange-v$Version-win64-portable.zip..." -ForegroundColor Yellow
+Copy-Item -Path $AppStage -Destination $PortStage -Recurse -Force
+[System.IO.File]::WriteAllText(
+    (Join-Path $PortStage "portable.txt"),
+    "Portable mode marker: settings and models are stored next to vc-ui.exe.`n",
+    $Utf8NoBom
+)
+
+$PortableZip = Join-Path $DistDir "VoIceChange-v$Version-win64-portable.zip"
+if (Test-Path $PortableZip) { Remove-Item $PortableZip -Force }
+Compress-Archive -Path (Join-Path $PortStage "*") -DestinationPath $PortableZip -CompressionLevel Optimal
+
+$Artifacts = @($PortableZip)
+
+Write-Host "[4/4] Building Inno Setup 6 installer (ISCC.exe)..." -ForegroundColor Yellow
 $WinInstDir = Join-Path $Root "installer\windows"
-foreach ($ico in @("app.ico", "installer.ico", "uninstall.ico")) {
-    $srcIco = Join-Path $WinInstDir "icons\$ico"
-    if (Test-Path $srcIco) { Copy-Item $srcIco (Join-Path $InstIcons $ico) -Force }
-}
-foreach ($f in @("Install-VoIceChange.ps1", "Uninstall-VoIceChange.ps1", "LICENSE_RU.txt", "INSTALL_STEPS_RU.txt")) {
-    $src = Join-Path $WinInstDir $f
-    if (-not (Test-Path $src)) { throw "Missing installer asset: $src" }
-    Copy-Item $src (Join-Path $InstFiles $f) -Force
-}
-
-# Компилируем нативные WinExe-лаунчеры без консоли
-$CscExe = @(
-    "C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe",
-    "C:\Windows\Microsoft.NET\Framework\v4.0.30319\csc.exe"
-) | Where-Object { Test-Path $_ } | Select-Object -First 1
-if (-not $CscExe) { throw "C# compiler (csc.exe) not found on this Windows runner." }
-
-$instExeOut   = Join-Path $Staging "VoIceChange-Installer.exe"
-$uninstExeOut = Join-Path $InstFiles "Uninstall.exe"
-
-$args1 = @("/nologo", "/target:winexe", "/optimize+", "/r:System.Windows.Forms.dll", "/out:$instExeOut")
-if (Test-Path (Join-Path $InstIcons "installer.ico")) { $args1 += "/win32icon:$(Join-Path $InstIcons 'installer.ico')" }
-$args1 += (Join-Path $WinInstDir "InstallLauncher.cs")
-& $CscExe @args1
-if ($LASTEXITCODE -ne 0) { throw "Failed to compile VoIceChange-Installer.exe" }
-
-$args2 = @("/nologo", "/target:winexe", "/optimize+", "/r:System.Windows.Forms.dll", "/out:$uninstExeOut")
-if (Test-Path (Join-Path $InstIcons "uninstall.ico")) { $args2 += "/win32icon:$(Join-Path $InstIcons 'uninstall.ico')" }
-$args2 += (Join-Path $WinInstDir "UninstallLauncher.cs")
-& $CscExe @args2
-if ($LASTEXITCODE -ne 0) { throw "Failed to compile Uninstall.exe" }
-
-Write-Host "[3/4] Packaging VoIceChange-v$Version-win64-installer.zip..." -ForegroundColor Yellow
-$MainZip = Join-Path $DistDir "VoIceChange-v$Version-win64-installer.zip"
-if (Test-Path $MainZip) { Remove-Item $MainZip -Force }
-Compress-Archive -Path (Join-Path $Staging "*") -DestinationPath $MainZip -CompressionLevel Optimal
-
-$Artifacts = @($MainZip)
-
-Write-Host "[4/4] Checking Inno Setup 6 (ISCC.exe)..." -ForegroundColor Yellow
 if (-not $SkipInno) {
     $Iscc = @(
         "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
@@ -136,7 +114,7 @@ if (-not $SkipInno) {
             Write-Host "  Built Inno Setup installer: $SetupExe" -ForegroundColor Green
         }
     } else {
-        Write-Host "  ISCC.exe not found — skipping .exe setup (ZIP installer is ready)." -ForegroundColor DarkGray
+        Write-Host "  ISCC.exe not found - skipping .exe setup (portable ZIP is ready)." -ForegroundColor DarkGray
     }
 }
 
@@ -146,7 +124,7 @@ $SumLines = foreach ($a in $Artifacts) {
     $h = (Get-FileHash -Path $a -Algorithm SHA256).Hash.ToLower()
     "$h  $(Split-Path -Leaf $a)"
 }
-[System.IO.File]::WriteAllLines($SumFile, $SumLines, (New-Object System.Text.UTF8Encoding($false)))
+[System.IO.File]::WriteAllLines($SumFile, $SumLines, $Utf8NoBom)
 
 Write-Host "`n=== Release build complete ===" -ForegroundColor Green
 foreach ($line in $SumLines) { Write-Host "  $line" }

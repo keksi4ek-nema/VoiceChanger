@@ -70,7 +70,7 @@ jobs:
         with:
           name: VoIceChange-v${{ steps.meta.outputs.version }}-win64
           path: |
-            dist/VoIceChange-v${{ steps.meta.outputs.version }}-win64-installer.zip
+            dist/VoIceChange-v${{ steps.meta.outputs.version }}-win64-portable.zip
             dist/VoIceChange-Setup-${{ steps.meta.outputs.version }}-win64.exe
             dist/SHA256SUMS.txt
           if-no-files-found: error
@@ -84,7 +84,7 @@ jobs:
           $tag = "${{ github.ref_name }}"
           $ver = "${{ steps.meta.outputs.version }}"
           $files = @(
-            "dist/VoIceChange-v$ver-win64-installer.zip",
+            "dist/VoIceChange-v$ver-win64-portable.zip",
             "dist/VoIceChange-Setup-$ver-win64.exe",
             "dist/SHA256SUMS.txt"
           ) | Where-Object { Test-Path $_ }
