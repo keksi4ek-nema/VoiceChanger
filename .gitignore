@@ -37,3 +37,4 @@ Thumbs.db
 *.bak
 .vscode/
 patches
+_audit_export
