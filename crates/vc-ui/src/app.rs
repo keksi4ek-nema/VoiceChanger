@@ -5377,6 +5377,15 @@ impl VoiceChangeApp {
                             TEXT_SECONDARY
                         }),
                 );
+                if job_snap.running || job_snap.progress.is_some() {
+                    ui.add_space(6.0);
+                    let p = job_snap.progress.unwrap_or(0.0).clamp(0.0, 1.0);
+                    ui.add(
+                        egui::ProgressBar::new(p)
+                            .show_percentage()
+                            .animate(job_snap.running),
+                    );
+                }
                 if (expert || job_snap.finished_ok == Some(false)) && !job_snap.logs.is_empty() {
                     ui.add_space(4.0);
                     egui::CollapsingHeader::new("Подробности установки")
