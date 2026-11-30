@@ -1,10 +1,13 @@
 #[cfg(windows)]
 mod imp {
     use std::ffi::c_void;
+    use std::sync::{Mutex, OnceLock};
 
     pub const PM_REMOVE: u32 = 0x0001;
     pub const WM_QUIT: u32 = 0x0012;
     pub const WM_CLOSE: u32 = 0x0010;
+    const WM_QUERYENDSESSION: u32 = 0x0011;
+    const WM_ENDSESSION: u32 = 0x0016;
     pub const SW_HIDE: i32 = 0;
     pub const SW_SHOW: i32 = 5;
     pub const SW_RESTORE: i32 = 9;
@@ -37,6 +40,22 @@ mod imp {
     }
 
     type EnumWindowsProc = unsafe extern "system" fn(isize, isize) -> i32;
+    type WndProc = unsafe extern "system" fn(isize, u32, usize, isize) -> isize;
+
+    #[repr(C)]
+    #[allow(dead_code)]
+    struct WndClassW {
+        style: u32,
+        lpfn_wnd_proc: WndProc,
+        cb_cls_extra: i32,
+        cb_wnd_extra: i32,
+        h_instance: isize,
+        h_icon: isize,
+        h_cursor: isize,
+        hbr_background: isize,
+        lpsz_menu_name: *const u16,
+        lpsz_class_name: *const u16,
+    }
 
     #[link(name = "kernel32")]
     extern "system" {
@@ -50,6 +69,7 @@ mod imp {
         fn OpenProcess(dw_desired_access: u32, b_inherit_handle: i32, dw_process_id: u32) -> isize;
         fn WaitForSingleObject(h_handle: isize, dw_milliseconds: u32) -> u32;
         fn CloseHandle(h_object: isize) -> i32;
+        fn GetModuleHandleW(lp_module_name: *const u16) -> isize;
     }
 
     #[link(name = "user32")]
@@ -81,6 +101,23 @@ mod imp {
             lp_caption: *const u16,
             u_type: u32,
         ) -> i32;
+        fn RegisterClassW(lp_wnd_class: *const WndClassW) -> u16;
+        fn CreateWindowExW(
+            dw_ex_style: u32,
+            lp_class_name: *const u16,
+            lp_window_name: *const u16,
+            dw_style: u32,
+            x: i32,
+            y: i32,
+            n_width: i32,
+            n_height: i32,
+            h_wnd_parent: isize,
+            h_menu: isize,
+            h_instance: isize,
+            lp_param: *mut c_void,
+        ) -> isize;
+        fn DestroyWindow(hwnd: isize) -> i32;
+        fn DefWindowProcW(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> isize;
     }
 
     pub fn pump_thread_messages() -> bool {
@@ -115,7 +152,7 @@ mod imp {
         let clen = GetClassNameW(hwnd, class_buf.as_mut_ptr(), class_buf.len() as i32);
         if clen > 0 {
             let cls = String::from_utf16_lossy(&class_buf[..clen as usize]);
-            if cls == "VoIceChangeHudOverlayWnd" {
+            if cls == "VoIceChangeHudOverlayWnd" || cls == "VoIceChangeSessionEndWnd" {
                 return 1;
             }
         }
@@ -199,7 +236,7 @@ mod imp {
         if hwnd == 0 {
             return true;
         }
-        unsafe { IsWindowVisible(hwnd) != 0 }
+        unsafe { IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0 }
     }
 
     /// Асинхронно отправляет WM_CLOSE в очередь главного окна (никогда не блокирует поток трея).
@@ -247,12 +284,113 @@ mod imp {
             }
         }
     }
+
+    type EndSessionFn = Box<dyn Fn() + Send + 'static>;
+    static END_SESSION_CB: OnceLock<Mutex<Option<EndSessionFn>>> = OnceLock::new();
+
+    unsafe extern "system" fn session_end_wnd_proc(
+        hwnd: isize,
+        msg: u32,
+        wparam: usize,
+        lparam: isize,
+    ) -> isize {
+        match msg {
+            WM_QUERYENDSESSION => {
+                if let Some(lock) = END_SESSION_CB.get() {
+                    if let Ok(guard) = lock.lock() {
+                        if let Some(cb) = guard.as_ref() {
+                            cb();
+                        }
+                    }
+                }
+                1
+            }
+            WM_ENDSESSION => {
+                if wparam != 0 {
+                    if let Some(lock) = END_SESSION_CB.get() {
+                        if let Ok(guard) = lock.lock() {
+                            if let Some(cb) = guard.as_ref() {
+                                cb();
+                            }
+                        }
+                    }
+                }
+                0
+            }
+            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        }
+    }
+
+    /// Скрытое системное окно для перехвата завершения сеанса Windows (`WM_QUERYENDSESSION`/`WM_ENDSESSION`),
+    /// чтобы гарантированно вернуть микрофон до выключения или перезагрузки ПК.
+    pub struct SessionEndGuard {
+        hwnd: isize,
+    }
+
+    impl SessionEndGuard {
+        pub fn install<F: Fn() + Send + 'static>(on_end_session: F) -> Self {
+            let lock = END_SESSION_CB.get_or_init(|| Mutex::new(None));
+            if let Ok(mut guard) = lock.lock() {
+                *guard = Some(Box::new(on_end_session));
+            }
+            let class_name: Vec<u16> = "VoIceChangeSessionEndWnd\0".encode_utf16().collect();
+            let title: Vec<u16> = "VoIceChangeSessionEnd\0".encode_utf16().collect();
+            let hwnd = unsafe {
+                let hinst = GetModuleHandleW(std::ptr::null());
+                let wc = WndClassW {
+                    style: 0,
+                    lpfn_wnd_proc: session_end_wnd_proc,
+                    cb_cls_extra: 0,
+                    cb_wnd_extra: 0,
+                    h_instance: hinst,
+                    h_icon: 0,
+                    h_cursor: 0,
+                    hbr_background: 0,
+                    lpsz_menu_name: std::ptr::null(),
+                    lpsz_class_name: class_name.as_ptr(),
+                };
+                let _ = RegisterClassW(&wc);
+                CreateWindowExW(
+                    0,
+                    class_name.as_ptr(),
+                    title.as_ptr(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    hinst,
+                    std::ptr::null_mut(),
+                )
+            };
+            Self { hwnd }
+        }
+    }
+
+    impl Drop for SessionEndGuard {
+        fn drop(&mut self) {
+            if self.hwnd != 0 {
+                unsafe {
+                    let _ = DestroyWindow(self.hwnd);
+                }
+                self.hwnd = 0;
+            }
+            if let Some(lock) = END_SESSION_CB.get() {
+                if let Ok(mut guard) = lock.lock() {
+                    *guard = None;
+                }
+            }
+        }
+    }
 }
 
 #[cfg(windows)]
 pub use imp::{
     acquire_single_instance, find_main_app_hwnd, focus_window_main_thread, hide_window, is_window_visible,
     pump_thread_messages, request_window_close, show_error_dialog, show_window_async, wait_for_pid_exit,
+    SessionEndGuard,
 };
 
 #[cfg(not(windows))]
@@ -275,3 +413,9 @@ pub fn show_error_dialog(_title: &str, _message: &str) {}
 pub fn wait_for_pid_exit(_pid: u32, _timeout_ms: u32) {}
 #[cfg(not(windows))]
 pub fn acquire_single_instance() -> bool { true }
+#[cfg(not(windows))]
+pub struct SessionEndGuard;
+#[cfg(not(windows))]
+impl SessionEndGuard {
+    pub fn install<F: Fn() + Send + 'static>(_on_end_session: F) -> Self { Self }
+}

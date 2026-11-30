@@ -196,10 +196,14 @@ pub fn spawn_detect_system_python(flag: Arc<AtomicBool>) {
 /// Проверяет, установлены ли базовые нейросети RVC (`vec-768-layer-12.onnx` и `rmvpe.onnx`).
 pub fn check_base_models_present(root_dir: &Path) -> (bool, bool) {
     let base = root_dir.join("models").join("base");
-    (
-        base.join("vec-768-layer-12.onnx").exists(),
-        base.join("rmvpe.onnx").exists(),
-    )
+    let exe_base = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("models").join("base")));
+    let has_file = |name: &str| -> bool {
+        base.join(name).is_file()
+            || exe_base.as_ref().is_some_and(|d| d.join(name).is_file())
+    };
+    (has_file("vec-768-layer-12.onnx"), has_file("rmvpe.onnx"))
 }
 
 fn detect_system_python() -> Option<(&'static str, Vec<&'static str>)> {

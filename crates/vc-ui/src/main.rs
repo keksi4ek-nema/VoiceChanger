@@ -52,6 +52,22 @@ fn seed_bundled_assets(exe_dir: &std::path::Path, data_dir: &std::path::Path) {
         }
         let _ = std::fs::copy(&src_cat, &dst_cat);
     }
+    let src_conv = exe_dir.join("tools").join("rvc-converter");
+    if src_conv.is_dir() {
+        let dst_conv = data_dir.join("tools").join("rvc-converter");
+        if let Ok(entries) = std::fs::read_dir(&src_conv) {
+            for entry in entries.flatten() {
+                let src_file = entry.path();
+                if src_file.is_file() {
+                    let dst_file = dst_conv.join(entry.file_name());
+                    if !dst_file.is_file() {
+                        let _ = std::fs::create_dir_all(&dst_conv);
+                        let _ = std::fs::copy(&src_file, &dst_file);
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Определяет рабочий каталог данных приложения строго от расположения `.exe` (без опоры на CWD):
@@ -111,6 +127,13 @@ fn main() -> eframe::Result<()> {
     if args.iter().any(|a| a == "--calibrate-from-samples") {
         vc_core::init_diagnostics(&root_dir);
         let _ = voice_studio::calibrate_mic_from_saved_takes(&root_dir);
+        return Ok(());
+    }
+
+    // --- Режим принудительного возврата микрофона (RunOnce, установщик, деинсталлятор) ---
+    if args.iter().any(|a| a == "--restore-mic") {
+        vc_core::init_diagnostics(&root_dir);
+        vbcable::run_restore_mic_mode(&root_dir);
         return Ok(());
     }
 

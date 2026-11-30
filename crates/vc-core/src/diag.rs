@@ -2,7 +2,9 @@ use std::collections::VecDeque;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Sender};
 use std::sync::{Mutex, OnceLock};
+use std::thread;
 
 const MAX_MEM_LOGS: usize = 500;
 const MAX_LOG_FILE_BYTES: u64 = 1_048_576; // 1 МБ
@@ -39,6 +41,7 @@ struct DiagState {
     entries: VecDeque<LogEntry>,
     root_dir: Option<PathBuf>,
     log_file: Option<PathBuf>,
+    writer_tx: Option<Sender<String>>,
 }
 
 impl DiagState {
@@ -48,6 +51,7 @@ impl DiagState {
             entries: VecDeque::with_capacity(MAX_MEM_LOGS),
             root_dir: None,
             log_file: None,
+            writer_tx: None,
         }
     }
 }
@@ -109,9 +113,25 @@ pub fn init_diagnostics(root_dir: &Path) {
         }
     }
 
+    let (tx, rx) = mpsc::channel::<String>();
+    let writer_path = log_path.clone();
+    let _ = thread::Builder::new()
+        .name("vc-log-writer".to_string())
+        .spawn(move || {
+            while let Ok(line) = rx.recv() {
+                if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&writer_path) {
+                    let _ = f.write_all(line.as_bytes());
+                    while let Ok(more) = rx.try_recv() {
+                        let _ = f.write_all(more.as_bytes());
+                    }
+                }
+            }
+        });
+
     let mut guard = state().lock().unwrap_or_else(|e| e.into_inner());
     guard.root_dir = Some(root_dir.to_path_buf());
     guard.log_file = Some(log_path);
+    guard.writer_tx = Some(tx);
     drop(guard);
     log_info("app", "Запуск VoIceChange — система диагностики инициализирована.");
 }
@@ -139,7 +159,7 @@ pub fn install_panic_hook() {
 fn push_entry(level: LogLevel, module: &str, message: impl Into<String>, details: Option<String>) {
     let msg = message.into();
     let ts = current_timestamp();
-    let file_to_write = {
+    let writer_tx = {
         let mut guard = state().lock().unwrap_or_else(|e| e.into_inner());
         let id = guard.next_id;
         guard.next_id = guard.next_id.wrapping_add(1);
@@ -154,17 +174,16 @@ fn push_entry(level: LogLevel, module: &str, message: impl Into<String>, details
             message: msg.clone(),
             details: details.clone(),
         });
-        guard.log_file.clone()
+        guard.writer_tx.clone()
     };
 
-    if let Some(path) = file_to_write {
-        if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&path) {
-            if let Some(ref det) = details {
-                let _ = writeln!(f, "[{}][{}][{}] {} | {}", ts, level.tag(), module, msg, det);
-            } else {
-                let _ = writeln!(f, "[{}][{}][{}] {}", ts, level.tag(), module, msg);
-            }
-        }
+    if let Some(tx) = writer_tx {
+        let line = if let Some(ref det) = details {
+            format!("[{}][{}][{}] {} | {}\n", ts, level.tag(), module, msg, det)
+        } else {
+            format!("[{}][{}][{}] {}\n", ts, level.tag(), module, msg)
+        };
+        let _ = tx.send(line);
     }
 }
 

@@ -105,6 +105,10 @@ impl TrayServiceHandle {
             .name("vc-tray-hotkeys".to_string())
             .spawn(move || {
                 let store = ConfigStore::new(&store_root);
+                let root_for_shutdown = store_root.clone();
+                let _session_end_guard = win32::SessionEndGuard::install(move || {
+                    crate::vbcable::run_restore_mic_mode(&root_for_shutdown);
+                });
                 let hud = HudController::start();
                 let mut templates = initial_configs.templates.clone();
                 let mut voices_map = initial_configs.voice_map();

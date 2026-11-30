@@ -45,6 +45,89 @@ pub fn resample_mono(input: &[f32], in_sr: u32, out_sr: u32) -> Vec<f32> {
     out
 }
 
+/// Потоковый антиалиасинговый ресемплер с сохранением истории между блоками.
+/// Исключает разрывы и ступеньки на границах 120-мс чанков перед ContentVec и RMVPE.
+pub struct StreamingResampler {
+    in_sr: u32,
+    out_sr: u32,
+    half: usize,
+    buf: Vec<f32>,
+    next_center: f64,
+}
+
+impl StreamingResampler {
+    pub fn new(in_sr: u32, out_sr: u32) -> Self {
+        let cutoff = if in_sr > 0 && out_sr > 0 {
+            ((out_sr as f64) / (in_sr as f64)).min(1.0)
+        } else {
+            1.0
+        };
+        let half = (4.0 / cutoff).ceil() as usize;
+        Self {
+            in_sr,
+            out_sr,
+            half,
+            buf: vec![0.0f32; half],
+            next_center: half as f64,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.buf.clear();
+        self.buf.resize(self.half, 0.0);
+        self.next_center = self.half as f64;
+    }
+
+    pub fn process(&mut self, input: &[f32]) -> Vec<f32> {
+        if input.is_empty() || self.in_sr == 0 || self.out_sr == 0 {
+            return Vec::new();
+        }
+        if self.in_sr == self.out_sr {
+            return input.to_vec();
+        }
+
+        self.buf.extend_from_slice(input);
+        let ratio = (self.in_sr as f64) / (self.out_sr as f64);
+        let cutoff = ((self.out_sr as f64) / (self.in_sr as f64)).min(1.0);
+        let half = self.half as isize;
+        let half_plus = (half as f64) + 1.0;
+        let limit = self.buf.len().saturating_sub(self.half) as f64;
+
+        let mut out = Vec::with_capacity((input.len() * self.out_sr as usize) / self.in_sr as usize + 2);
+        while self.next_center < limit {
+            let center = self.next_center;
+            let base = center.floor() as isize;
+            let i_start = (base - half).max(0);
+            let i_end = (base + half).min(self.buf.len() as isize - 1);
+
+            let mut acc = 0.0f64;
+            let mut w_sum = 0.0f64;
+            for i in i_start..=i_end {
+                let x = (i as f64) - center;
+                let sinc = if x.abs() < 1e-6 {
+                    1.0
+                } else {
+                    let px = std::f64::consts::PI * x * cutoff;
+                    px.sin() / px
+                };
+                let win = 0.5 * (1.0 + (std::f64::consts::PI * x / half_plus).cos());
+                let w = sinc * win;
+                acc += (self.buf[i as usize] as f64) * w;
+                w_sum += w;
+            }
+            out.push(if w_sum > 1e-8 { (acc / w_sum) as f32 } else { 0.0 });
+            self.next_center += ratio;
+        }
+
+        let consume = (self.next_center.floor() as usize).saturating_sub(self.half);
+        if consume > 0 && consume <= self.buf.len() {
+            self.buf.drain(..consume);
+            self.next_center -= consume as f64;
+        }
+        out
+    }
+}
+
 /// Лёгкий ФВЧ 1-го порядка (~80 Гц @ 16 кГц): убирает постоянное смещение (DC)
 /// и низкочастотный гул системника/стола до анализа F0 и ContentVec.
 pub struct HighPass80Hz {
@@ -227,6 +310,24 @@ mod tests {
         assert_eq!(out.len(), 1_600);
         for &s in &out {
             assert!((s - 0.75).abs() < 1e-4);
+        }
+    }
+
+    #[test]
+    fn test_streaming_resampler_is_seamless_across_chunks() {
+        let total = 4800 * 3;
+        let input: Vec<f32> = (0..total)
+            .map(|i| 0.5 * (2.0 * PI * 220.0 * (i as f32) / 48_000.0).sin())
+            .collect();
+        let mut sr = StreamingResampler::new(48_000, 16_000);
+        let mut streamed = Vec::new();
+        for chunk in input.chunks(1920) {
+            streamed.extend(sr.process(chunk));
+        }
+        let oneshot = resample_mono(&input, 48_000, 16_000);
+        let n = streamed.len().min(oneshot.len());
+        for i in 16..(n - 16) {
+            assert!((streamed[i] - oneshot[i]).abs() < 1e-4, "mismatch at {i}");
         }
     }
 

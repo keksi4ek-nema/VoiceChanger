@@ -15,7 +15,7 @@ use vc_core::{
     VoiceProfile,
 };
 
-use crate::audio::{resample_mono, HighPass80Hz, SolaStitcher};
+use crate::audio::{resample_mono, HighPass80Hz, SolaStitcher, StreamingResampler};
 use crate::mel::{estimate_f0_yin, shift_and_quantize_f0, RmvpeMelExtractor};
 use crate::session::{build_ort_session, FastNormalRng};
 use crate::vcidx::VcIndex;
@@ -210,6 +210,41 @@ struct VoiceMetaJson {
     inter_channels: Option<usize>,
 }
 
+impl VoiceMetaJson {
+    fn validate(&self) -> Result<(), String> {
+        if let Some(dim) = self.phone_dim {
+            if dim != 256 && dim != 768 {
+                return Err(format!("Некорректный phone_dim={} в .meta.json (ожидается 256 или 768)", dim));
+            }
+        }
+        if let Some(ch) = self.inter_channels {
+            if !(1..=512).contains(&ch) {
+                return Err(format!("Некорректный inter_channels={} в .meta.json (допустимо 1..=512)", ch));
+            }
+        }
+        if let Some(sr) = self.sample_rate {
+            if !matches!(sr, 32_000 | 40_000 | 48_000) {
+                return Err(format!("Неподдерживаемая sample_rate={} в .meta.json", sr));
+            }
+        }
+        if let Some(hop) = self.hop_length {
+            if !(160..=1024).contains(&hop) {
+                return Err(format!("Некорректный hop_length={} в .meta.json (допустимо 160..=1024)", hop));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct GeneratorCacheKey {
+    path: PathBuf,
+    use_gpu_directml: bool,
+    use_fp16: bool,
+    gpu_device_id: i32,
+    cpu_threads: usize,
+}
+
 /// Вычисляет единую длину скользящего окна (кратную 20 мс) для прогрева и стриминга.
 pub fn compute_window_params(cfg: &RvcGlobalConfig) -> (u32, u32, u32, u32, u32, u32) {
     let block_ms = cfg.block_ms.clamp(60, 600);
@@ -289,6 +324,9 @@ impl VoiceModelAsset {
         )?;
 
         let meta = load_voice_meta(&onnx_full);
+        if let Some(ref m) = meta {
+            m.validate()?;
+        }
 
         let resolved_version = meta
             .as_ref()
@@ -319,7 +357,7 @@ impl VoiceModelAsset {
         let (_, _, _, _, _, window_ms) = compute_window_params(rvc_cfg);
         let warmup_frames = ((window_ms as usize) / 10).max(20);
 
-        let _ = warmup_generator(
+        warmup_generator(
             &mut session,
             warmup_frames,
             phone_dim,
@@ -327,7 +365,7 @@ impl VoiceModelAsset {
             hop_length,
             resolved_has_f0,
             external_har,
-        );
+        )?;
 
         let index = if let Some(idx_str) = index_path {
             if !idx_str.trim().is_empty() && *index_rate > 1e-4 {
@@ -386,7 +424,7 @@ impl VoiceModelAsset {
         root_dir: &Path,
         profile: &VoiceProfile,
         rvc_cfg: &RvcGlobalConfig,
-        gen_cache: &Mutex<HashMap<PathBuf, Arc<CachedGeneratorEntry>>>,
+        gen_cache: &Mutex<HashMap<GeneratorCacheKey, Arc<CachedGeneratorEntry>>>,
         idx_cache: &Mutex<HashMap<PathBuf, Arc<VcIndex>>>,
     ) -> Result<Self, String> {
         let VoiceEngineConfig::RvcOnnx {
@@ -404,10 +442,17 @@ impl VoiceModelAsset {
         };
 
         let onnx_full = resolve_path(root_dir, model_path);
+        let cache_key = GeneratorCacheKey {
+            path: onnx_full.clone(),
+            use_gpu_directml: rvc_cfg.use_gpu_directml,
+            use_fp16: rvc_cfg.use_fp16,
+            gpu_device_id: rvc_cfg.gpu_device_id,
+            cpu_threads: rvc_cfg.cpu_threads,
+        };
         let cached_gen = gen_cache
             .lock()
             .ok()
-            .and_then(|g| g.get(&onnx_full).cloned());
+            .and_then(|g| g.get(&cache_key).cloned());
 
         let gen_entry = if let Some(entry) = cached_gen {
             entry
@@ -421,6 +466,9 @@ impl VoiceModelAsset {
             )?;
 
             let meta = load_voice_meta(&onnx_full);
+            if let Some(ref m) = meta {
+                m.validate()?;
+            }
 
             let resolved_version = meta
                 .as_ref()
@@ -451,7 +499,7 @@ impl VoiceModelAsset {
             let (_, _, _, _, _, window_ms) = compute_window_params(rvc_cfg);
             let warmup_frames = ((window_ms as usize) / 10).max(20);
 
-            let _ = warmup_generator(
+            warmup_generator(
                 &mut session,
                 warmup_frames,
                 phone_dim,
@@ -459,7 +507,7 @@ impl VoiceModelAsset {
                 hop_length,
                 resolved_has_f0,
                 external_har,
-            );
+            )?;
 
             println!(
                 "[rvc-engine] Голос '{}' загружен в кэш ({}, RVC {}, {} Гц, f0={}, external_har={}, warmup_T={})",
@@ -477,7 +525,7 @@ impl VoiceModelAsset {
                 model_sample_rate: resolved_sr,
             });
             if let Ok(mut guard) = gen_cache.lock() {
-                guard.insert(onnx_full.clone(), Arc::clone(&entry));
+                guard.insert(cache_key, Arc::clone(&entry));
             }
             entry
         };
@@ -607,42 +655,42 @@ fn warmup_generator(
             let har_t =
                 Tensor::from_array((vec![1i64, har_len as i64, 1i64], vec![0.0f32; har_len]))
                     .map_err(|e| e.to_string())?;
-            let _ = session.run(ort::inputs![
+            session.run(ort::inputs![
                 "phone" => phone_t,
                 "pitch" => pitch_t,
                 "har" => har_t,
                 "ds" => ds_t,
                 "rnd" => rnd_t,
-            ]);
+            ]).map_err(|e| format!("Ошибка прогрева генератора (external_har): {}", e))?;
         } else {
             let lengths_t =
                 Tensor::from_array((vec![1i64], vec![t as i64])).map_err(|e| e.to_string())?;
             let pitchf_t = Tensor::from_array((vec![1i64, t as i64], vec![0.0f32; t]))
                 .map_err(|e| e.to_string())?;
-            let _ = session.run(ort::inputs![
+            session.run(ort::inputs![
                 "phone" => phone_t,
                 "phone_lengths" => lengths_t,
                 "pitch" => pitch_t,
                 "pitchf" => pitchf_t,
                 "ds" => ds_t,
                 "rnd" => rnd_t,
-            ]);
+            ]).map_err(|e| format!("Ошибка прогрева генератора (f0): {}", e))?;
         }
     } else if external_har {
-        let _ = session.run(ort::inputs![
+        session.run(ort::inputs![
             "phone" => phone_t,
             "ds" => ds_t,
             "rnd" => rnd_t,
-        ]);
+        ]).map_err(|e| format!("Ошибка прогрева генератора (no-f0 external_har): {}", e))?;
     } else {
         let lengths_t =
             Tensor::from_array((vec![1i64], vec![t as i64])).map_err(|e| e.to_string())?;
-        let _ = session.run(ort::inputs![
+        session.run(ort::inputs![
             "phone" => phone_t,
             "phone_lengths" => lengths_t,
             "ds" => ds_t,
             "rnd" => rnd_t,
-        ]);
+        ]).map_err(|e| format!("Ошибка прогрева генератора (no-f0): {}", e))?;
     }
     Ok(())
 }
@@ -663,9 +711,25 @@ pub struct SharedRvcRuntime {
 impl SharedRvcRuntime {
     pub fn load(root_dir: &Path, cfg: RvcGlobalConfig) -> Result<Self, String> {
         let base_dir = resolve_path(root_dir, &cfg.base_models_dir);
-        let v2_path = base_dir.join("vec-768-layer-12.onnx");
-        let v1_path = base_dir.join("vec-256-layer-9.onnx");
-        let rmvpe_path = base_dir.join("rmvpe.onnx");
+        let exe_base_dir = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.join(&cfg.base_models_dir)));
+        let find_base = |filename: &str| -> PathBuf {
+            let primary = base_dir.join(filename);
+            if primary.is_file() {
+                return primary;
+            }
+            if let Some(ref alt_dir) = exe_base_dir {
+                let alt = alt_dir.join(filename);
+                if alt.is_file() {
+                    return alt;
+                }
+            }
+            primary
+        };
+        let v2_path = find_base("vec-768-layer-12.onnx");
+        let v1_path = find_base("vec-256-layer-9.onnx");
+        let rmvpe_path = find_base("rmvpe.onnx");
 
         // По умолчанию ("auto" или "cpu") ContentVec и RMVPE работают на CPU —
         // это полностью изолирует Stage 1 от загруженности GPU в играх/Chrome.
@@ -1070,13 +1134,26 @@ impl SharedRvcRuntime {
             }
         }
         if non_finite > 0 {
-            vc_core::log_warn(
-                "rvc-engine",
-                format!(
-                    "Генератор вернул {} NaN/Inf сэмплов (заменены тишиной; при повторении отключите FP16).",
-                    non_finite
-                ),
-            );
+            static LAST_NAN_WARN: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+            let should_warn = {
+                let mut g = LAST_NAN_WARN.lock().unwrap_or_else(|e| e.into_inner());
+                let now = Instant::now();
+                if g.is_none_or(|prev| now.duration_since(prev) >= std::time::Duration::from_secs(5)) {
+                    *g = Some(now);
+                    true
+                } else {
+                    false
+                }
+            };
+            if should_warn {
+                vc_core::log_warn(
+                    "rvc-engine",
+                    format!(
+                        "Генератор вернул {} NaN/Inf сэмплов (заменены тишиной; при повторении отключите FP16).",
+                        non_finite
+                    ),
+                );
+            }
         }
 
         Ok((audio_out, t_gen.elapsed().as_secs_f32() * 1000.0))
@@ -1304,6 +1381,8 @@ impl RvcVoiceProcessor {
             .spawn(move || {
                 set_worker_above_normal_priority();
                 let mut hpf_16k = HighPass80Hz::new(16_000);
+                let mut resampler_sr = 48_000u32;
+                let mut resampler_in = StreamingResampler::new(resampler_sr, 16_000);
                 let mut rolling_16k = vec![0.0f32; window_samples_16k];
                 let mut speech_hangover_blocks: u8 = 0;
                 let mut last_gen = 0u64;
@@ -1313,8 +1392,13 @@ impl RvcVoiceProcessor {
                     if job.generation != gen_s1.load(Ordering::Acquire) {
                         continue;
                     }
+                    if job.stream_sr != resampler_sr {
+                        resampler_sr = job.stream_sr;
+                        resampler_in = StreamingResampler::new(resampler_sr, 16_000);
+                    }
                     if job.generation != last_gen {
                         hpf_16k.reset();
+                        resampler_in.reset();
                         rolling_16k.fill(0.0);
                         speech_hangover_blocks = 0;
                         last_gen = job.generation;
@@ -1338,7 +1422,7 @@ impl RvcVoiceProcessor {
                         continue;
                     }
 
-                    let mut block_16k = resample_mono(&job.block_mono, job.stream_sr, 16_000);
+                    let mut block_16k = resampler_in.process(&job.block_mono);
                     hpf_16k.process_in_place(&mut block_16k);
 
                     let n_new = block_16k.len().min(window_samples_16k);
@@ -1881,7 +1965,7 @@ pub struct RvcProcessorFactory {
     root_dir: PathBuf,
     rvc_cfg: RvcGlobalConfig,
     runtime: Option<Arc<SharedRvcRuntime>>,
-    gen_cache: Mutex<HashMap<PathBuf, Arc<CachedGeneratorEntry>>>,
+    gen_cache: Mutex<HashMap<GeneratorCacheKey, Arc<CachedGeneratorEntry>>>,
     idx_cache: Mutex<HashMap<PathBuf, Arc<VcIndex>>>,
     fallback: DefaultProcessorFactory,
 }

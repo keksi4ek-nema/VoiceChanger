@@ -22,12 +22,94 @@ pub struct VbCableInstallState {
     pub last_error_detail: Option<String>,
 }
 
+#[cfg(windows)]
+const RUNONCE_SUBKEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\RunOnce";
+#[cfg(windows)]
+const RUNONCE_VALUE: &str = "VoIceChangeRestoreMic";
+
+/// Регистрирует одноразовый возврат микрофона в `HKCU\...\RunOnce` на случай перезагрузки или сбоя ПК.
+#[cfg(windows)]
+pub fn register_restore_mic_runonce() {
+    use std::ffi::c_void;
+
+    const HKEY_CURRENT_USER: isize = -2147483647; // 0x80000001
+    const REG_SZ: u32 = 1;
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegSetKeyValueW(
+            hkey: isize,
+            lp_sub_key: *const u16,
+            lp_value_name: *const u16,
+            dw_type: u32,
+            lp_data: *const c_void,
+            cb_data: u32,
+        ) -> i32;
+    }
+
+    let Ok(exe) = std::env::current_exe() else { return };
+    let cmd = format!("\"{}\" --restore-mic", exe.display());
+    let sub_w: Vec<u16> = RUNONCE_SUBKEY.encode_utf16().chain(std::iter::once(0)).collect();
+    let val_w: Vec<u16> = RUNONCE_VALUE.encode_utf16().chain(std::iter::once(0)).collect();
+    let data_w: Vec<u16> = cmd.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        let _ = RegSetKeyValueW(
+            HKEY_CURRENT_USER,
+            sub_w.as_ptr(),
+            val_w.as_ptr(),
+            REG_SZ,
+            data_w.as_ptr().cast(),
+            (data_w.len() * 2) as u32,
+        );
+    }
+}
+
+#[cfg(not(windows))]
+pub fn register_restore_mic_runonce() {}
+
+/// Удаляет ключ `RunOnce` после штатного восстановления микрофона.
+#[cfg(windows)]
+pub fn clear_restore_mic_runonce() {
+    const HKEY_CURRENT_USER: isize = -2147483647; // 0x80000001
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegDeleteKeyValueW(hkey: isize, lp_sub_key: *const u16, lp_value_name: *const u16) -> i32;
+    }
+    let sub_w: Vec<u16> = RUNONCE_SUBKEY.encode_utf16().chain(std::iter::once(0)).collect();
+    let val_w: Vec<u16> = RUNONCE_VALUE.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, sub_w.as_ptr(), val_w.as_ptr());
+    }
+}
+
+#[cfg(not(windows))]
+pub fn clear_restore_mic_runonce() {}
+
+fn is_cable_id(id: &str) -> bool {
+    vc_core::list_capture_devices()
+        .into_iter()
+        .any(|d| d.id == id && d.is_virtual_cable)
+}
+
 /// Обновляет целевой ID физического микрофона в `config/watchdog_restore.txt`,
-/// чтобы запущенный сторожок всегда возвращал именно актуальный выбранный микрофон.
+/// сохраняет исходные роли Windows (`Console`/`Multimedia`/`Communications`)
+/// и регистрирует страховочный `RunOnce` на случай перезагрузки ПК.
 pub fn save_watchdog_restore_target(root_dir: &Path, real_mic_id: &str) {
     let cfg_dir = root_dir.join("config");
     let _ = fs::create_dir_all(&cfg_dir);
     let _ = fs::write(cfg_dir.join("watchdog_restore.txt"), real_mic_id.trim());
+
+    let roles_path = cfg_dir.join("mic_restore_roles.txt");
+    if !roles_path.is_file() {
+        let c0 = vc_core::get_default_capture_id().filter(|id| !is_cable_id(id));
+        let c1 = vc_core::get_default_multimedia_capture_id().filter(|id| !is_cable_id(id));
+        let c2 = vc_core::get_default_communications_capture_id().filter(|id| !is_cable_id(id));
+        if c0.is_some() || c1.is_some() || c2.is_some() {
+            let body = format!("{}\n{}\n{}\n", c0.unwrap_or_default(), c1.unwrap_or_default(), c2.unwrap_or_default());
+            let _ = fs::write(&roles_path, body);
+        }
+    }
+    register_restore_mic_runonce();
 }
 
 /// Запускает лёгкий фоновый сторожок (`vc-ui.exe --watchdog-mic ...`) без окна и без нагрузки на CPU/RAM.
@@ -67,6 +149,60 @@ pub fn spawn_mic_watchdog(real_mic_id: &str, cable_out_id: &str) -> Result<u32, 
     Ok(wpid)
 }
 
+/// Восстанавливает исходный микрофон Windows (по сохранённым ролям или `watchdog_restore.txt`)
+/// и снимает ключ `RunOnce`. Используется в `--restore-mic` и в сторожке.
+pub fn run_restore_mic_mode(root_dir: &Path) {
+    restore_mic_inner(root_dir, None, None);
+    clear_restore_mic_runonce();
+}
+
+fn restore_mic_inner(root_dir: &Path, fallback_arg: Option<&str>, cable_arg: Option<&str>) {
+    let cfg_dir = root_dir.join("config");
+    let dynamic_id = fs::read_to_string(cfg_dir.join("watchdog_restore.txt"))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| fallback_arg.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()));
+
+    let cur_console = vc_core::get_default_capture_id();
+    let cur_comm = vc_core::get_default_communications_capture_id();
+    let cable_still_default = vc_core::is_virtual_cable_default_capture()
+        || cable_arg.is_some_and(|cid| {
+            cur_console.as_deref() == Some(cid) || cur_comm.as_deref() == Some(cid)
+        });
+
+    if cable_still_default {
+        let roles_path = cfg_dir.join("mic_restore_roles.txt");
+        let mut restored_by_roles = false;
+        if let Ok(raw) = fs::read_to_string(&roles_path) {
+            let lines: Vec<&str> = raw.lines().collect();
+            for (role, id) in lines.iter().take(3).enumerate() {
+                let id = id.trim();
+                if !id.is_empty() && !is_cable_id(id) && vc_core::set_default_endpoint_for_role(id, role as u32).is_ok() {
+                    restored_by_roles = true;
+                }
+            }
+        }
+        if !restored_by_roles || vc_core::is_virtual_cable_default_capture() {
+            if let Some(target) = vc_core::pick_real_microphone(dynamic_id.as_deref()).map(|m| m.id).or(dynamic_id) {
+                for attempt in 0..2 {
+                    if let Err(e) = vc_core::set_default_endpoint(&target) {
+                        vc_core::log_error("watchdog", "Не удалось восстановить микрофон Windows", Some(e));
+                    } else if attempt == 0 {
+                        vc_core::log_info("watchdog", "Восстановлен реальный микрофон Windows по умолчанию.");
+                    }
+                    thread::sleep(Duration::from_millis(160));
+                    if !vc_core::is_virtual_cable_default_capture() {
+                        break;
+                    }
+                }
+            }
+        }
+        let _ = fs::remove_file(&roles_path);
+    }
+    let _ = vc_core::ensure_real_playback_default();
+}
+
 /// Точка входа фонового сторожка (вызывается в `main()` до создания GUI и без загрузки ONNX).
 /// Занимает < 2 МБ ОЗУ и 0% CPU — просто ждёт завершения `parent_pid` через ядро Windows.
 pub fn run_mic_watchdog_mode(root_dir: &Path, parent_pid: u32, restore_id: &str, cable_id: &str) {
@@ -78,51 +214,8 @@ pub fn run_mic_watchdog_mode(root_dir: &Path, parent_pid: u32, restore_id: &str,
     // Небольшая пауза 140 мс, чтобы штатный on_exit успел освободить WASAPI и вернуть микрофон
     thread::sleep(Duration::from_millis(140));
 
-    // Читаем актуальный ID физического микрофона (если пользователь переключил микрофон во время сессии)
-    let dynamic_id = fs::read_to_string(root_dir.join("config").join("watchdog_restore.txt"))
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| restore_id.to_string());
-
-    let cur_console = vc_core::get_default_capture_id();
-    let cur_comm = vc_core::get_default_communications_capture_id();
-    let cable_still_default = vc_core::is_virtual_cable_default_capture()
-        || cur_console.as_deref() == Some(cable_id)
-        || cur_comm.as_deref() == Some(cable_id);
-
-    if cable_still_default && !dynamic_id.trim().is_empty() {
-        let fallback_id = vc_core::pick_real_microphone(Some(&dynamic_id))
-            .map(|m| m.id)
-            .unwrap_or(dynamic_id);
-
-        for attempt in 0..2 {
-            match vc_core::set_default_endpoint(&fallback_id) {
-                Ok(()) => {
-                    if attempt == 0 {
-                        vc_core::log_info(
-                            "watchdog",
-                            "Сторожок автоматически восстановил реальный микрофон Windows по умолчанию (Console + Communications).",
-                        );
-                    }
-                }
-                Err(e) => {
-                    vc_core::log_error(
-                        "watchdog",
-                        "Сторожку не удалось восстановить микрофон Windows",
-                        Some(e),
-                    );
-                }
-            }
-            thread::sleep(Duration::from_millis(160));
-            if !vc_core::is_virtual_cable_default_capture() {
-                break;
-            }
-        }
-    }
-
-    // Дополнительно следим, чтобы наушники/колонки не остались на CABLE Input
-    let _ = vc_core::ensure_real_playback_default();
+    restore_mic_inner(root_dir, Some(restore_id), Some(cable_id));
+    clear_restore_mic_runonce();
 }
 
 /// Запускает 1-клик автоустановку VB-Audio Virtual Cable (скачивание + тихая установка).

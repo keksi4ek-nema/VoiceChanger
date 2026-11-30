@@ -630,6 +630,16 @@ mod win_impl {
         }
     }
 
+    pub fn get_default_multimedia_capture_id() -> Option<String> {
+        let _com = ComGuard::init();
+        unsafe {
+            let enumerator = create_enumerator().ok()?;
+            let id = get_default_id_for_flow_role(enumerator, E_CAPTURE, E_MULTIMEDIA);
+            com_release(enumerator);
+            id
+        }
+    }
+
     pub fn get_default_communications_capture_id() -> Option<String> {
         let _com = ComGuard::init();
         unsafe {
@@ -721,6 +731,57 @@ mod win_impl {
                 "Не удалось получить IPolicyConfig (hr=0x{:08X}, hr2=0x{:08X})",
                 hr as u32, hr2 as u32
             ))
+        }
+    }
+
+    /// Переключает аудиоустройство по умолчанию только для указанной роли Windows
+    /// (`0 = Console`, `1 = Multimedia`, `2 = Communications`).
+    pub fn set_default_endpoint_for_role(device_id: &str, role: u32) -> Result<(), String> {
+        if device_id.trim().is_empty() {
+            return Err("Пустой ID аудиоустройства".to_string());
+        }
+        let _com = ComGuard::init();
+        let wide_id = to_wide_null(device_id);
+
+        unsafe {
+            let mut pc: *mut c_void = ptr::null_mut();
+            let hr = CoCreateInstance(
+                &CLSID_POLICY_CONFIG_CLIENT,
+                ptr::null_mut(),
+                CLSCTX_ALL,
+                &IID_IPOLICY_CONFIG,
+                &mut pc,
+            );
+            if hr >= 0 && !pc.is_null() {
+                let vtbl = *(pc as *const *const IPolicyConfigVtbl);
+                let r = ((*vtbl).set_default_endpoint)(pc, wide_id.as_ptr(), role);
+                com_release(pc);
+                return if r >= 0 {
+                    Ok(())
+                } else {
+                    Err(format!("IPolicyConfig::SetDefaultEndpoint(role={}) failed: 0x{:08X}", role, r as u32))
+                };
+            }
+
+            let mut pcv: *mut c_void = ptr::null_mut();
+            let hr2 = CoCreateInstance(
+                &CLSID_POLICY_CONFIG_CLIENT,
+                ptr::null_mut(),
+                CLSCTX_ALL,
+                &IID_IPOLICY_CONFIG_VISTA,
+                &mut pcv,
+            );
+            if hr2 >= 0 && !pcv.is_null() {
+                let vtbl = *(pcv as *const *const IPolicyConfigVistaVtbl);
+                let r = ((*vtbl).set_default_endpoint)(pcv, wide_id.as_ptr(), role);
+                com_release(pcv);
+                return if r >= 0 {
+                    Ok(())
+                } else {
+                    Err(format!("IPolicyConfigVista::SetDefaultEndpoint(role={}) failed: 0x{:08X}", role, r as u32))
+                };
+            }
+            Err(format!("Не удалось получить IPolicyConfig (hr=0x{:08X}, hr2=0x{:08X})", hr as u32, hr2 as u32))
         }
     }
 
@@ -1130,8 +1191,9 @@ mod win_impl {
 #[cfg(windows)]
 pub use win_impl::{
     get_default_capture_id, get_default_communications_capture_id,
-    get_default_communications_render_id, get_default_render_id, list_capture_devices,
-    list_render_devices, set_default_endpoint, WasapiCapture, WasapiRender,
+    get_default_communications_render_id, get_default_multimedia_capture_id,
+    get_default_render_id, list_capture_devices, list_render_devices, set_default_endpoint,
+    set_default_endpoint_for_role, WasapiCapture, WasapiRender,
 };
 
 #[cfg(not(windows))]
@@ -1141,6 +1203,8 @@ pub fn list_render_devices() -> Vec<AudioEndpointInfo> { Vec::new() }
 #[cfg(not(windows))]
 pub fn get_default_capture_id() -> Option<String> { None }
 #[cfg(not(windows))]
+pub fn get_default_multimedia_capture_id() -> Option<String> { None }
+#[cfg(not(windows))]
 pub fn get_default_communications_capture_id() -> Option<String> { None }
 #[cfg(not(windows))]
 pub fn get_default_render_id() -> Option<String> { None }
@@ -1148,6 +1212,10 @@ pub fn get_default_render_id() -> Option<String> { None }
 pub fn get_default_communications_render_id() -> Option<String> { None }
 #[cfg(not(windows))]
 pub fn set_default_endpoint(_device_id: &str) -> Result<(), String> {
+    Err("Поддерживается только на Windows".to_string())
+}
+#[cfg(not(windows))]
+pub fn set_default_endpoint_for_role(_device_id: &str, _role: u32) -> Result<(), String> {
     Err("Поддерживается только на Windows".to_string())
 }
 

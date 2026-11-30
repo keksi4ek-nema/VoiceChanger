@@ -23,7 +23,8 @@ pub use pool::{ActivePoolRuntime, SlotInfo, ACTIVE_POOL_SIZE};
 pub use processor::{DefaultProcessorFactory, ProcessorFactory, VoiceProcessor};
 pub use wasapi::{
     ensure_real_playback_default, explain_wasapi_hr, find_vbcable_endpoints,
-    get_default_capture_id, get_default_communications_capture_id, get_default_render_id,
-    is_virtual_cable_default_capture, list_capture_devices, list_physical_microphones,
-    list_render_devices, pick_real_microphone, set_default_endpoint, AudioEndpointInfo,
+    get_default_capture_id, get_default_communications_capture_id,
+    get_default_multimedia_capture_id, get_default_render_id, is_virtual_cable_default_capture,
+    list_capture_devices, list_physical_microphones, list_render_devices, pick_real_microphone,
+    set_default_endpoint, set_default_endpoint_for_role, AudioEndpointInfo,
 };
