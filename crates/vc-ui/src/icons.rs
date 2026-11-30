@@ -129,6 +129,7 @@ pub fn default_icon_for_profile(profile: Option<&VoiceProfile>, is_original: boo
             BuiltinDspKind::Echo => BuiltinIcon::Ghost,
             BuiltinDspKind::Quiet => BuiltinIcon::Cat,
             BuiltinDspKind::Tremolo => BuiltinIcon::Alien,
+            BuiltinDspKind::OppositeGender => BuiltinIcon::Announcer,
         },
     }
 }
