@@ -174,11 +174,7 @@ pub fn check_converter_status(root_dir: &Path, python_available: bool) -> Conver
     let scripts_present = conv_dir.join("convert.py").exists();
     let venv_dir = conv_dir.join("venv");
     let venv_py_exists = venv_dir.join("Scripts").join("python.exe").exists();
-    let site_pkgs = venv_dir.join("Lib").join("site-packages");
-    let deps_present = venv_dir.join(".vc_deps_ok").is_file()
-        || (site_pkgs.join("torch").is_dir()
-            && site_pkgs.join("onnx").is_dir()
-            && site_pkgs.join("onnxruntime").is_dir());
+    let deps_present = venv_dir.join(".vc_deps_ok").is_file();
     let venv_present = venv_py_exists && deps_present;
     ConverterAddonStatus {
         scripts_present,
@@ -230,6 +226,7 @@ pub struct AddonJobState {
     pub running: bool,
     pub title: String,
     pub progress_text: String,
+    pub progress: Option<f32>,
     pub logs: Vec<String>,
     pub finished_ok: Option<bool>,
     pub reload_voices_needed: bool,
@@ -254,6 +251,21 @@ fn push_job_log(state: &Arc<Mutex<AddonJobState>>, line: impl Into<String>) {
         let drain_n = g.logs.len() - 250;
         g.logs.drain(..drain_n);
     }
+}
+
+fn push_job_log_silent(state: &Arc<Mutex<AddonJobState>>, line: impl Into<String>) {
+    let msg = line.into();
+    let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
+    g.logs.push(msg);
+    if g.logs.len() > 250 {
+        let drain_n = g.logs.len() - 250;
+        g.logs.drain(..drain_n);
+    }
+}
+
+fn set_job_progress(state: &Arc<Mutex<AddonJobState>>, value: Option<f32>) {
+    let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
+    g.progress = value.map(|v| v.clamp(0.0, 1.0));
 }
 
 fn ps_single_quote(s: &str) -> String {
@@ -345,6 +357,16 @@ fn ensure_https(url: &str) -> Result<(), String> {
 /// Надёжно скачивает файл по HTTPS: сначала через встроенный в Windows `curl.exe`,
 /// при неудаче — через PowerShell `System.Net.WebClient` (TLS 1.2/1.3).
 fn download_url_to_file(url: &str, dest: &Path) -> Result<(), String> {
+    download_url_to_file_progress(url, dest, None, None, (0.0, 1.0))
+}
+
+fn download_url_to_file_progress(
+    url: &str,
+    dest: &Path,
+    expected_bytes: Option<u64>,
+    state: Option<&Arc<Mutex<AddonJobState>>>,
+    progress_range: (f32, f32),
+) -> Result<(), String> {
     ensure_https(url)?;
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent)
@@ -378,12 +400,34 @@ fn download_url_to_file(url: &str, dest: &Path) -> Result<(), String> {
         curl.creation_flags(CREATE_NO_WINDOW);
     }
 
-    if let Ok(out) = curl.output() {
-        if out.status.success() && tmp.exists() && fs::metadata(&tmp).map(|m| m.len()).unwrap_or(0) > 0 {
-            let _ = fs::remove_file(dest);
-            fs::rename(&tmp, dest)
-                .map_err(|e| format!("Не удалось сохранить файл {}: {}", dest.display(), e))?;
-            return Ok(());
+    if let Ok(mut child) = curl.spawn() {
+        let (p0, p1) = progress_range;
+        loop {
+            if let (Some(st), Some(total)) = (state, expected_bytes.filter(|&b| b > 0)) {
+                let cur = fs::metadata(&tmp).map(|m| m.len()).unwrap_or(0);
+                let frac = (cur as f32 / total as f32).clamp(0.0, 0.99);
+                set_job_progress(st, Some(p0 + (p1 - p0) * frac));
+            }
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    if status.success()
+                        && tmp.exists()
+                        && fs::metadata(&tmp).map(|m| m.len()).unwrap_or(0) > 0
+                    {
+                        if let Some(st) = state {
+                            set_job_progress(st, Some(p1));
+                        }
+                        let _ = fs::remove_file(dest);
+                        fs::rename(&tmp, dest).map_err(|e| {
+                            format!("Не удалось сохранить файл {}: {}", dest.display(), e)
+                        })?;
+                        return Ok(());
+                    }
+                    break;
+                }
+                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(150)),
+                Err(_) => break,
+            }
         }
     }
     let _ = fs::remove_file(&tmp);
@@ -720,6 +764,8 @@ fn install_catalog_voice_blocking(
     let voice_dir = root_dir.join("models").join("voices").join(&item.id);
     fs::create_dir_all(&voice_dir)
         .map_err(|e| format!("Не удалось создать папку модели: {}", e))?;
+    set_job_progress(state, Some(0.02));
+    let expected_bytes = (item.size_mb > 0.1).then_some((item.size_mb * 1024.0 * 1024.0) as u64);
 
     let (final_onnx_path, final_idx_path) =
         if item.model_url.to_ascii_lowercase().ends_with(".zip") {
@@ -728,7 +774,7 @@ fn install_catalog_voice_blocking(
                 state,
                 format!("Скачивание архива модели ({:.0} МБ)...", item.size_mb),
             );
-            download_url_to_file(&item.model_url, &zip_dst)?;
+            download_url_to_file_progress(&item.model_url, &zip_dst, expected_bytes, Some(state), (0.05, 0.85))?;
             verify_download(&zip_dst, item.sha256.as_deref(), &item.name, state)?;
             push_job_log(state, "Распаковка архива модели...");
             extract_zip_archive(&zip_dst, &voice_dir)?;
@@ -744,7 +790,7 @@ fn install_catalog_voice_blocking(
                 state,
                 format!("Скачивание нейросети ({:.0} МБ)...", item.size_mb),
             );
-            download_url_to_file(&item.model_url, &onnx_dst)?;
+            download_url_to_file_progress(&item.model_url, &onnx_dst, expected_bytes, Some(state), (0.05, 0.82))?;
             verify_download(&onnx_dst, item.sha256.as_deref(), &item.name, state)?;
 
             if let Some(ref meta_url) = item.meta_url {
@@ -759,7 +805,7 @@ fn install_catalog_voice_blocking(
                 if !idx_url.trim().is_empty() {
                     push_job_log(state, "Скачивание файла оттенков тембра (.vcidx)...");
                     let idx_dst = voice_dir.join(format!("{}.vcidx", item.id));
-                    download_url_to_file(idx_url, &idx_dst)?;
+                    download_url_to_file_progress(idx_url, &idx_dst, None, Some(state), (0.82, 0.92))?;
                     verify_download(&idx_dst, item.index_sha256.as_deref(), "индекс тембра (.vcidx)", state)?;
                     idx_opt = Some(idx_dst);
                 }
@@ -793,6 +839,7 @@ fn install_catalog_voice_blocking(
     });
 
     push_job_log(state, "Регистрация голоса в config/voices.yaml...");
+    set_job_progress(state, Some(0.96));
     let store = ConfigStore::new(root_dir);
     let mut cfg = store.load_or_init()?;
     let profile = VoiceProfile {
@@ -817,6 +864,7 @@ fn install_catalog_voice_blocking(
         cfg.voices.push(profile);
     }
     store.save_voices(&cfg.voices)?;
+    set_job_progress(state, Some(1.0));
     Ok(())
 }
 
@@ -831,6 +879,7 @@ pub fn spawn_install_base_models(
         g.running = true;
         g.title = "Установка движка реалистичных голосов".to_string();
         g.progress_text = "Подготовка...".to_string();
+        g.progress = Some(0.0);
         g.logs.clear();
         g.finished_ok = None;
         g.reload_voices_needed = false;
@@ -843,17 +892,22 @@ pub fn spawn_install_base_models(
         .spawn(move || {
             let base_dir = root_dir.join("models").join("base");
             let mut err_opt: Option<String> = None;
-            for m in &models {
+            let total_models = models.len().max(1) as f32;
+            for (idx, m) in models.iter().enumerate() {
+                let p0 = idx as f32 / total_models;
+                let p1 = (idx + 1) as f32 / total_models;
                 let dst = base_dir.join(&m.filename);
                 if dst.exists() {
                     push_job_log(&state, format!("Уже установлено: {}", m.filename));
+                    set_job_progress(&state, Some(p1));
                     continue;
                 }
                 push_job_log(
                     &state,
                     format!("Скачивание {} ({:.0} МБ)...", m.name, m.size_mb),
                 );
-                if let Err(e) = download_url_to_file(&m.url, &dst) {
+                let exp_bytes = (m.size_mb > 0.1).then_some((m.size_mb * 1024.0 * 1024.0) as u64);
+                if let Err(e) = download_url_to_file_progress(&m.url, &dst, exp_bytes, Some(&state), (p0, p1)) {
                     err_opt = Some(e);
                     break;
                 }
@@ -867,6 +921,7 @@ pub fn spawn_install_base_models(
             match err_opt {
                 None => {
                     g.finished_ok = Some(true);
+                    g.progress = Some(1.0);
                     g.restart_hint = true;
                     g.progress_text =
                         "Движок реалистичных голосов установлен! Перезапустите приложение для его активации."
@@ -875,6 +930,7 @@ pub fn spawn_install_base_models(
                 }
                 Some(e) => {
                     g.finished_ok = Some(false);
+                    g.progress = None;
                     g.progress_text = format!("Ошибка: {}", e);
                     g.logs.push(format!("ОШИБКА: {}", e));
                     vc_core::log_error("addons", "Ошибка скачивания базовых моделей RVC", Some(e));
@@ -886,6 +942,7 @@ pub fn spawn_install_base_models(
         let mut g = state_err.lock().unwrap_or_else(|e| e.into_inner());
         g.running = false;
         g.finished_ok = Some(false);
+        g.progress = None;
         g.progress_text = format!("Не удалось запустить загрузку: {}", e);
     }
 }
@@ -903,6 +960,7 @@ pub fn spawn_install_converter_addon(
         g.running = true;
         g.title = "Установка модуля «Конвертер готовых моделей голосов»".to_string();
         g.progress_text = "Проверка Python 3...".to_string();
+        g.progress = Some(0.02);
         g.logs.clear();
         g.finished_ok = None;
         g.reload_voices_needed = false;
@@ -924,6 +982,7 @@ pub fn spawn_install_converter_addon(
             match res {
                 Ok(()) => {
                     g.finished_ok = Some(true);
+                    g.progress = Some(1.0);
                     g.progress_text =
                         "Модуль «Конвертер готовых моделей голосов» установлен! Теперь можно подключать сторонние обученные модели во вкладке «Голоса»."
                             .to_string();
@@ -931,6 +990,7 @@ pub fn spawn_install_converter_addon(
                 }
                 Err(e) => {
                     g.finished_ok = Some(false);
+                    g.progress = None;
                     g.progress_text = format!("Ошибка установки конвертера: {}", e);
                     g.logs.push(format!("ОШИБКА: {}", e));
                     vc_core::log_error("addons", "Не удалось установить конвертер RVC", Some(e));
@@ -942,6 +1002,7 @@ pub fn spawn_install_converter_addon(
         let mut g = state_err.lock().unwrap_or_else(|e| e.into_inner());
         g.running = false;
         g.finished_ok = Some(false);
+        g.progress = None;
         g.progress_text = format!("Не удалось запустить поток установки: {}", e);
     }
 }
@@ -972,6 +1033,7 @@ fn run_cmd_stream_logs(
     mut cmd: Command,
     state: &Arc<Mutex<AddonJobState>>,
     step_label: &str,
+    progress_cap: Option<f32>,
 ) -> Result<(), String> {
     // Гарантируем UTF-8 и немедленный вывод для Python/pip даже при кириллице в пути профиля Windows
     cmd.env("PYTHONUTF8", "1")
@@ -997,7 +1059,7 @@ fn run_cmd_stream_logs(
                 if trimmed.is_empty() {
                     return;
                 }
-                push_job_log(&state_err, format!("[stderr] {}", line));
+                push_job_log_silent(&state_err, format!("[stderr] {}", line));
                 let lower = trimmed.to_ascii_lowercase();
                 let is_notice = lower.starts_with("[notice]")
                     || lower.starts_with("warning:")
@@ -1019,7 +1081,13 @@ fn run_cmd_stream_logs(
     if let Some(stdout) = child.stdout.take() {
         read_pipe_lines_lossy(stdout, |line| {
             if !line.trim().is_empty() {
-                push_job_log(state, line);
+                push_job_log_silent(state, line);
+                if let Some(cap) = progress_cap {
+                    let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
+                    let cur = g.progress.unwrap_or(0.0);
+                    let next = (cur + 0.015).min(cap);
+                    g.progress = Some(next);
+                }
             }
         });
     }
@@ -1061,8 +1129,9 @@ fn install_converter_blocking(
     if !conv_dir.join("convert.py").exists() {
         if let Some(url) = converter_zip_url.filter(|u| !u.trim().is_empty()) {
             push_job_log(state, "Скачивание модуля конвертера с GitHub...");
+            set_job_progress(state, Some(0.05));
             let zip_dst = conv_dir.join("rvc_converter_addon.zip");
-            download_url_to_file(url, &zip_dst)?;
+            download_url_to_file_progress(url, &zip_dst, None, Some(state), (0.05, 0.15))?;
             verify_download(&zip_dst, converter_zip_sha256, "модуль конвертера", state)?;
             push_job_log(state, "Распаковка файлов конвертера...");
             extract_zip_archive(&zip_dst, &conv_dir)?;
@@ -1087,22 +1156,24 @@ fn install_converter_blocking(
     let venv_py = venv_dir.join("Scripts").join("python.exe");
     if !venv_py.exists() {
         push_job_log(state, "Создание изолированного Python venv...");
+        set_job_progress(state, Some(0.18));
         let mut cmd = Command::new(py_exe);
         cmd.args(&py_args)
             .arg("-m")
             .arg("venv")
             .arg(&venv_dir)
             .current_dir(&conv_dir);
-        run_cmd_stream_logs(cmd, state, "Создание venv")?;
+        run_cmd_stream_logs(cmd, state, "Создание venv", Some(0.28))?;
     }
 
     // 4. Устанавливаем зависимости внутрь venv
     let deps_marker = venv_dir.join(".vc_deps_ok");
     let _ = fs::remove_file(&deps_marker);
     let req_path = conv_dir.join("requirements.txt");
+    set_job_progress(state, Some(0.30));
     push_job_log(
         state,
-        "Установка пакетов конвертера (torch/onnx/faiss) — может занять 2–5 минут...",
+        "Установка модуля конвертера — может занять 2–5 минут...",
     );
     let mut pip_cmd = Command::new(&venv_py);
     pip_cmd
@@ -1115,7 +1186,7 @@ fn install_converter_blocking(
             "pip",
         ])
         .current_dir(&conv_dir);
-    let _ = run_cmd_stream_logs(pip_cmd, state, "Обновление pip");
+    let _ = run_cmd_stream_logs(pip_cmd, state, "Обновление pip", Some(0.38));
 
     const CONVERTER_PACKAGES: &[&str] = &[
         "torch>=2.6.0",
@@ -1167,8 +1238,9 @@ fn install_converter_blocking(
     } else {
         inst_cmd.args(CONVERTER_PACKAGES);
     }
-    run_cmd_stream_logs(inst_cmd, state, "Установка зависимостей конвертера")?;
+    run_cmd_stream_logs(inst_cmd, state, "Установка зависимостей конвертера", Some(0.95))?;
     let _ = fs::write(&deps_marker, "ok\n");
+    set_job_progress(state, Some(1.0));
     Ok(())
 }
 

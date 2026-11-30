@@ -185,6 +185,7 @@ pub enum BuiltinDspKind {
     Echo,
     Quiet,
     Tremolo,
+    OppositeGender,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -449,6 +450,13 @@ fn default_voices_file() -> VoicesFile {
                 icon_path: None,
                 gain_db: 0.0,
                 engine: VoiceEngineConfig::BuiltinDsp { effect: BuiltinDspKind::Tremolo },
+            },
+            VoiceProfile {
+                id: "dsp_opposite_gender".to_string(),
+                name: "Противоположный пол".to_string(),
+                icon_path: None,
+                gain_db: 0.0,
+                engine: VoiceEngineConfig::BuiltinDsp { effect: BuiltinDspKind::OppositeGender },
             },
         ],
     }
