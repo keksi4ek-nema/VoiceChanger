@@ -11,8 +11,9 @@ use ort::session::Session;
 use ort::value::Tensor;
 use serde::Deserialize;
 use vc_core::{
-    DefaultProcessorFactory, ProcessorFactory, RvcGlobalConfig, VoiceEngineConfig, VoiceProcessor,
-    VoiceProfile,
+    DefaultProcessorFactory, ProcessorFactory, RvcGlobalConfig, StageOutcome, StageStatsSnapshot,
+    TelemetryCollector, TelemetryScope, TelemetrySender, TelemetryStage, VoiceEngineConfig,
+    VoiceProcessor, VoiceProfile, DEFAULT_STAGE_CAPACITY,
 };
 
 use crate::audio::{resample_mono, HighPass80Hz, SolaStitcher, StreamingResampler};
@@ -698,6 +699,113 @@ fn warmup_generator(
 /// Общие базовые нейросети (ContentVec v2/v1 + RMVPE), загружаются ОДИН РАЗ на всё приложение.
 /// По умолчанию обе сети работают на CPU (не конкурируют с играми/браузером за GPU и экономят ~700 МБ VRAM),
 /// а на видеокарте остаётся только компактный 55-МБ генератор в отдельном потоке конвейера.
+type Stage1VecOutput = (Vec<f32>, usize, f32);
+type Stage1F0Output = (Vec<i64>, Vec<f32>, f32);
+
+struct Stage1VecRaw {
+    result: Result<(Vec<f32>, usize), String>,
+    dur_us: u64,
+}
+
+struct Stage1F0Raw {
+    result: Result<(Vec<i64>, Vec<f32>), String>,
+    dur_us: u64,
+    skipped: bool,
+}
+
+struct DrainOnDrop<'a> {
+    telemetry: &'a TelemetryCollector,
+    scope: TelemetryScope,
+}
+
+impl Drop for DrainOnDrop<'_> {
+    fn drop(&mut self) {
+        let _ = self.telemetry.try_drain_scope(self.scope);
+    }
+}
+
+#[inline]
+fn should_update_live_stats(scope: TelemetryScope) -> bool {
+    scope == TelemetryScope::Live
+}
+
+fn resolve_stage1_join_results(
+    vec_join: thread::Result<Stage1VecRaw>,
+    f0_join: thread::Result<Stage1F0Raw>,
+    block_id: u64,
+    telemetry: &TelemetrySender,
+) -> (Result<Stage1VecOutput, String>, Result<Stage1F0Output, String>) {
+    let vec_outcome = match vec_join {
+        Ok(Stage1VecRaw {
+            result: Ok((feats, frames_50)),
+            dur_us,
+        }) => {
+            if frames_50 == 0 {
+                telemetry.record_stage(
+                    block_id,
+                    TelemetryStage::ContentVec,
+                    dur_us,
+                    StageOutcome::Error,
+                );
+                Err("ContentVec вернул 0 кадров".to_string())
+            } else {
+                telemetry.record_stage(
+                    block_id,
+                    TelemetryStage::ContentVec,
+                    dur_us,
+                    StageOutcome::Ok,
+                );
+                Ok((feats, frames_50, (dur_us as f32) / 1000.0))
+            }
+        }
+        Ok(Stage1VecRaw {
+            result: Err(err),
+            dur_us,
+        }) => {
+            telemetry.record_stage(
+                block_id,
+                TelemetryStage::ContentVec,
+                dur_us,
+                StageOutcome::Error,
+            );
+            Err(err)
+        }
+        Err(_) => {
+            telemetry.record_stage(block_id, TelemetryStage::ContentVec, 0, StageOutcome::Error);
+            Err("ContentVec thread panic".to_string())
+        }
+    };
+
+    let f0_outcome = match f0_join {
+        Ok(Stage1F0Raw {
+            result: Ok((pitch, pitchf)),
+            dur_us,
+            skipped,
+        }) => {
+            if skipped {
+                telemetry.record_stage(block_id, TelemetryStage::F0, 0, StageOutcome::Skipped);
+            } else {
+                telemetry.record_stage(block_id, TelemetryStage::F0, dur_us, StageOutcome::Ok);
+            }
+            Ok((pitch, pitchf, (dur_us as f32) / 1000.0))
+        }
+        Ok(Stage1F0Raw {
+            result: Err(err),
+            dur_us,
+            ..
+        }) => {
+            telemetry.record_stage(block_id, TelemetryStage::F0, dur_us, StageOutcome::Error);
+            Err(err)
+        }
+        Err(_) => {
+            telemetry.record_stage(block_id, TelemetryStage::F0, 0, StageOutcome::Error);
+            Err("F0 thread panic".to_string())
+        }
+    };
+
+    (vec_outcome, f0_outcome)
+}
+
 pub struct SharedRvcRuntime {
     pub cfg: RvcGlobalConfig,
     pub root_dir: PathBuf,
@@ -706,6 +814,8 @@ pub struct SharedRvcRuntime {
     rmvpe: Option<(Mutex<Session>, &'static str)>,
     mel: RmvpeMelExtractor,
     pub live_stats: Mutex<RvcLiveStats>,
+    telemetry: Arc<TelemetryCollector>,
+    next_block_id: Arc<AtomicU64>,
 }
 
 impl SharedRvcRuntime {
@@ -871,6 +981,8 @@ impl SharedRvcRuntime {
                 gen_backend: "DirectML-FP16".to_string(),
                 ..RvcLiveStats::default()
             }),
+            telemetry: Arc::new(TelemetryCollector::default()),
+            next_block_id: Arc::new(AtomicU64::new(1)),
         })
     }
 
@@ -888,54 +1000,140 @@ impl SharedRvcRuntime {
         format!("ContentVec={}, F0={}", v2, f0)
     }
 
+    #[inline]
+    pub(crate) fn next_block_id(&self) -> u64 {
+        self.next_block_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    pub fn telemetry_stage_snapshot(
+        &self,
+        scope: TelemetryScope,
+        stage: TelemetryStage,
+    ) -> StageStatsSnapshot {
+        self.telemetry.stage_snapshot(scope, stage)
+    }
+
+    pub fn telemetry_dropped_events(&self, scope: TelemetryScope) -> u64 {
+        self.telemetry.dropped_events(scope)
+    }
+
+    pub fn set_telemetry_enabled(&self, enabled: bool) {
+        self.telemetry.set_enabled(enabled);
+    }
+
+    pub fn is_telemetry_enabled(&self) -> bool {
+        self.telemetry.is_enabled()
+    }
+
+    pub fn reset_telemetry(&self, scope: TelemetryScope) {
+        self.telemetry.reset_scope(scope);
+    }
+
+    fn select_encoder(
+        &self,
+        dim: usize,
+        block_id: u64,
+        telemetry: &TelemetrySender,
+    ) -> Result<&Mutex<Session>, String> {
+        if dim == 256 {
+            match self.vec_v1.as_ref() {
+                Some((m, _)) => Ok(m),
+                None => {
+                    telemetry.record_stage(
+                        block_id,
+                        TelemetryStage::ContentVec,
+                        0,
+                        StageOutcome::Error,
+                    );
+                    Err("Не загружен vec-256-layer-9.onnx для RVC v1".to_string())
+                }
+            }
+        } else {
+            match self.vec_v2.as_ref() {
+                Some((m, _)) => Ok(m),
+                None => {
+                    telemetry.record_stage(
+                        block_id,
+                        TelemetryStage::ContentVec,
+                        0,
+                        StageOutcome::Error,
+                    );
+                    Err("Не загружен vec-768-layer-12.onnx для RVC v2".to_string())
+                }
+            }
+        }
+    }
+
     /// Ступень 1 конвейера (CPU): параллельно считает ContentVec и RMVPE/YIN + индекс `.vcidx`.
     pub fn run_stage1_features(
         &self,
         audio_16k: &[f32],
         voice: &VoiceModelAsset,
     ) -> Result<(Stage1Features, Stage1Timings), String> {
+        let _drain = DrainOnDrop {
+            telemetry: &self.telemetry,
+            scope: TelemetryScope::Bench,
+        };
+        let block_id = self.next_block_id();
+        self.run_stage1_features_instrumented(
+            audio_16k,
+            voice,
+            block_id,
+            self.telemetry.sender_ref(TelemetryScope::Bench),
+        )
+    }
+
+    fn run_stage1_features_instrumented(
+        &self,
+        audio_16k: &[f32],
+        voice: &VoiceModelAsset,
+        block_id: u64,
+        telemetry: &TelemetrySender,
+    ) -> Result<(Stage1Features, Stage1Timings), String> {
         let t_s1 = Instant::now();
         let target_frames = (audio_16k.len() / 160).max(2);
         let dim = voice.phone_dim;
 
         let t_par = Instant::now();
-        let encoder_mutex = if dim == 256 {
-            &self
-                .vec_v1
-                .as_ref()
-                .ok_or_else(|| "Не загружен vec-256-layer-9.onnx для RVC v1".to_string())?
-                .0
-        } else {
-            &self
-                .vec_v2
-                .as_ref()
-                .ok_or_else(|| "Не загружен vec-768-layer-12.onnx для RVC v2".to_string())?
-                .0
-        };
+        let encoder_mutex = self.select_encoder(dim, block_id, telemetry)?;
 
-        let (vec_res, f0_res) = thread::scope(|scope| {
-            let h_vec = scope.spawn(|| -> Result<(Vec<f32>, usize, f32), String> {
+        let (vec_join, f0_join) = thread::scope(|scope| {
+            let h_vec = scope.spawn(|| -> Stage1VecRaw {
                 let t0 = Instant::now();
-                let mut padded_16k = vec![0.0f32; audio_16k.len() + 320];
-                padded_16k[160..160 + audio_16k.len()].copy_from_slice(audio_16k);
-                let src_t =
-                    Tensor::from_array((vec![1i64, padded_16k.len() as i64], padded_16k))
-                        .map_err(|e| e.to_string())?;
-                let mut guard = encoder_mutex.lock().unwrap_or_else(|e| e.into_inner());
-                let outputs = guard
-                    .run(ort::inputs!["source" => src_t])
-                    .map_err(|e| format!("ContentVec run error: {}", e))?;
-                let (shape, data) = outputs["embed"]
-                    .try_extract_tensor::<f32>()
-                    .map_err(|e| format!("ContentVec extract error: {}", e))?;
-                let t50 = shape.get(1).copied().unwrap_or(0) as usize;
-                Ok((data.to_vec(), t50, t0.elapsed().as_secs_f32() * 1000.0))
+                let result = (|| -> Result<(Vec<f32>, usize), String> {
+                    let mut padded_16k = vec![0.0f32; audio_16k.len() + 320];
+                    padded_16k[160..160 + audio_16k.len()].copy_from_slice(audio_16k);
+                    let src_t =
+                        Tensor::from_array((vec![1i64, padded_16k.len() as i64], padded_16k))
+                            .map_err(|e| e.to_string())?;
+                    let mut guard = encoder_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                    let outputs = guard
+                        .run(ort::inputs!["source" => src_t])
+                        .map_err(|e| format!("ContentVec run error: {}", e))?;
+                    let (shape, data) = outputs["embed"]
+                        .try_extract_tensor::<f32>()
+                        .map_err(|e| format!("ContentVec extract error: {}", e))?;
+                    let t50 = shape.get(1).copied().unwrap_or(0) as usize;
+                    Ok((data.to_vec(), t50))
+                })();
+                let dur_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
+                Stage1VecRaw { result, dur_us }
             });
 
-            let h_f0 = scope.spawn(|| -> Result<(Vec<i64>, Vec<f32>, f32), String> {
+            let h_f0 = scope.spawn(|| -> Stage1F0Raw {
+                if !voice.has_f0 {
+                    let f0_hz = vec![0.0f32; target_frames];
+                    let (pitch, pitchf) =
+                        shift_and_quantize_f0(&f0_hz, voice.live_params.pitch_semitones());
+                    return Stage1F0Raw {
+                        result: Ok((pitch, pitchf)),
+                        dur_us: 0,
+                        skipped: true,
+                    };
+                }
                 let t0 = Instant::now();
-                let f0_hz = if voice.has_f0 {
-                    if let Some((ref rmvpe_mutex, _)) = self.rmvpe {
+                let result = (|| -> Result<(Vec<i64>, Vec<f32>), String> {
+                    let f0_hz = if let Some((ref rmvpe_mutex, _)) = self.rmvpe {
                         let (mel_data, _raw_t, pad_t) = self.mel.compute_mel(audio_16k);
                         let mel_t = Tensor::from_array((vec![1i64, 128, pad_t as i64], mel_data))
                             .map_err(|e| e.to_string())?;
@@ -952,46 +1150,55 @@ impl SharedRvcRuntime {
                         self.mel.decode_f0(&hidden, target_frames, 0.03)
                     } else {
                         estimate_f0_yin(audio_16k, target_frames)
-                    }
-                } else {
-                    vec![0.0f32; target_frames]
-                };
-                let (pitch, pitchf) = shift_and_quantize_f0(&f0_hz, voice.live_params.pitch_semitones());
-                Ok((pitch, pitchf, t0.elapsed().as_secs_f32() * 1000.0))
+                    };
+                    let (pitch, pitchf) =
+                        shift_and_quantize_f0(&f0_hz, voice.live_params.pitch_semitones());
+                    Ok((pitch, pitchf))
+                })();
+                let dur_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
+                Stage1F0Raw {
+                    result,
+                    dur_us,
+                    skipped: false,
+                }
             });
 
-            (
-                h_vec.join().map_err(|_| "ContentVec thread panic".to_string()),
-                h_f0.join().map_err(|_| "F0 thread panic".to_string()),
-            )
+            (h_vec.join(), h_f0.join())
         });
 
-        let (feats_50_orig, frames_50, contentvec_ms) = vec_res??;
-        let (pitch, pitchf, f0_ms) = f0_res??;
         let parallel_enc_f0_ms = t_par.elapsed().as_secs_f32() * 1000.0;
-
-        if frames_50 == 0 {
-            return Err("ContentVec вернул 0 кадров".to_string());
-        }
+        let (vec_outcome, f0_outcome) =
+            resolve_stage1_join_results(vec_join, f0_join, block_id, telemetry);
+        let (feats_50_orig, frames_50, contentvec_ms) = vec_outcome?;
+        let (pitch, pitchf, f0_ms) = f0_outcome?;
 
         let t_idx = Instant::now();
         let cur_index_rate = voice.live_params.index_rate();
-        let feats_50_blended = if let Some(ref idx) = voice.index {
+        let (feats_50_blended, idx_used) = if let Some(ref idx) = voice.index {
             if idx.dim() == dim && cur_index_rate > 1e-4 {
-                idx.blend_features(
-                    &feats_50_orig,
-                    frames_50,
-                    cur_index_rate,
-                    self.cfg.index_nprobe,
-                    self.cfg.cpu_threads,
+                (
+                    idx.blend_features(
+                        &feats_50_orig,
+                        frames_50,
+                        cur_index_rate,
+                        self.cfg.index_nprobe,
+                        self.cfg.cpu_threads,
+                    ),
+                    true,
                 )
             } else {
-                feats_50_orig.clone()
+                (feats_50_orig.clone(), false)
             }
         } else {
-            feats_50_orig.clone()
+            (feats_50_orig.clone(), false)
         };
-        let index_ms = t_idx.elapsed().as_secs_f32() * 1000.0;
+        let idx_us = u64::try_from(t_idx.elapsed().as_micros()).unwrap_or(u64::MAX);
+        let index_ms = (idx_us as f32) / 1000.0;
+        if idx_used {
+            telemetry.record_stage(block_id, TelemetryStage::VcIndex, idx_us, StageOutcome::Ok);
+        } else {
+            telemetry.record_stage(block_id, TelemetryStage::VcIndex, 0, StageOutcome::Skipped);
+        }
 
         let protect = voice.live_params.protect().clamp(0.0, 0.5);
         let apply_protect = voice.index.is_some() && cur_index_rate > 1e-4 && protect < 0.5;
@@ -1039,7 +1246,30 @@ impl SharedRvcRuntime {
         voice: &VoiceModelAsset,
         rng: &mut FastNormalRng,
     ) -> Result<(Vec<f32>, f32), String> {
+        let _drain = DrainOnDrop {
+            telemetry: &self.telemetry,
+            scope: TelemetryScope::Bench,
+        };
+        let block_id = self.next_block_id();
+        self.run_stage2_generator_instrumented(
+            feats,
+            voice,
+            rng,
+            block_id,
+            self.telemetry.sender_ref(TelemetryScope::Bench),
+        )
+    }
+
+    fn run_stage2_generator_instrumented(
+        &self,
+        feats: Stage1Features,
+        voice: &VoiceModelAsset,
+        rng: &mut FastNormalRng,
+        block_id: u64,
+        telemetry: &TelemetrySender,
+    ) -> Result<(Vec<f32>, f32), String> {
         let t_gen = Instant::now();
+        let res = (|| -> Result<Vec<f32>, String> {
         let target_frames = feats.target_frames;
         let dim = voice.phone_dim;
 
@@ -1156,7 +1386,29 @@ impl SharedRvcRuntime {
             }
         }
 
-        Ok((audio_out, t_gen.elapsed().as_secs_f32() * 1000.0))
+        Ok(audio_out)
+        })();
+        let gen_us = u64::try_from(t_gen.elapsed().as_micros()).unwrap_or(u64::MAX);
+        match res {
+            Ok(audio_out) => {
+                telemetry.record_stage(
+                    block_id,
+                    TelemetryStage::Generator,
+                    gen_us,
+                    StageOutcome::Ok,
+                );
+                Ok((audio_out, (gen_us as f32) / 1000.0))
+            }
+            Err(err) => {
+                telemetry.record_stage(
+                    block_id,
+                    TelemetryStage::Generator,
+                    gen_us,
+                    StageOutcome::Error,
+                );
+                Err(err)
+            }
+        }
     }
 
     /// Последовательный прогон обеих ступеней (для `rvc-bench` и офлайн-конвертации WAV).
@@ -1166,10 +1418,28 @@ impl SharedRvcRuntime {
         voice: &VoiceModelAsset,
         rng: &mut FastNormalRng,
     ) -> Result<(Vec<f32>, ChunkTimings), String> {
+        self.run_rvc_chunk_in_scope(audio_16k, voice, rng, TelemetryScope::Bench)
+    }
+
+    pub fn run_rvc_chunk_in_scope(
+        &self,
+        audio_16k: &[f32],
+        voice: &VoiceModelAsset,
+        rng: &mut FastNormalRng,
+        scope: TelemetryScope,
+    ) -> Result<(Vec<f32>, ChunkTimings), String> {
+        let _drain = DrainOnDrop {
+            telemetry: &self.telemetry,
+            scope,
+        };
         let t_total = Instant::now();
-        let (feats, s1) = self.run_stage1_features(audio_16k, voice)?;
+        let block_id = self.next_block_id();
+        let sender = self.telemetry.sender_ref(scope);
+        let (feats, s1) =
+            self.run_stage1_features_instrumented(audio_16k, voice, block_id, sender)?;
         let target_frames = feats.target_frames;
-        let (audio_out, generator_ms) = self.run_stage2_generator(feats, voice, rng)?;
+        let (audio_out, generator_ms) =
+            self.run_stage2_generator_instrumented(feats, voice, rng, block_id, sender)?;
 
         let timings = ChunkTimings {
             contentvec_ms: s1.contentvec_ms,
@@ -1248,6 +1518,7 @@ pub fn apply_rms_envelope(input_16k: &[f32], gen_audio: &mut [f32], rms_mix_rate
 
 struct Stage1Job {
     generation: u64,
+    block_id: u64,
     /// Сырой моно-блок в частоте потока (48 кГц): ресемплинг и ФВЧ вынесены с аудиопотока в worker_s1!
     block_mono: Vec<f32>,
     /// Предшествующий живой контекст микрофона (48 кГц) при тёплом переключении голоса (L8).
@@ -1263,6 +1534,7 @@ enum Stage2Job {
     },
     Voice {
         generation: u64,
+        block_id: u64,
         audio_16k: Vec<f32>,
         stream_sr: u32,
         feats: Stage1Features,
@@ -1338,6 +1610,7 @@ pub struct RvcVoiceProcessor {
     fifo_ms_bits: Arc<AtomicU32>,
     target_fifo_ms_bits: Arc<AtomicU32>,
     generation: Arc<AtomicU64>,
+    next_block_id: Arc<AtomicU64>,
     pending_s1: Arc<AtomicUsize>,
     s1_tx: Option<Sender<Stage1Job>>,
     res_rx: Receiver<InferenceResult>,
@@ -1347,6 +1620,14 @@ pub struct RvcVoiceProcessor {
 
 impl RvcVoiceProcessor {
     pub fn new(runtime: Arc<SharedRvcRuntime>, voice: Arc<VoiceModelAsset>) -> Self {
+        Self::new_with_scope(runtime, voice, TelemetryScope::Live)
+    }
+
+    pub fn new_with_scope(
+        runtime: Arc<SharedRvcRuntime>,
+        voice: Arc<VoiceModelAsset>,
+        scope: TelemetryScope,
+    ) -> Self {
         let (block_ms, _extra_ms, right_pad_ms, sola_fade_ms, sola_search_ms, window_ms) =
             compute_window_params(&runtime.cfg);
         let window_samples_16k = (window_ms as usize) * 16;
@@ -1370,6 +1651,10 @@ impl RvcVoiceProcessor {
         } else {
             "rvc-cpu"
         };
+
+        let next_block_id = Arc::clone(&runtime.next_block_id);
+        let sender_s1 = runtime.telemetry.sender(scope);
+        let sender_s2 = runtime.telemetry.sender(scope);
 
         // --- Поток Ступени 1 (CPU: Ресемплинг + ФВЧ + ContentVec || RMVPE + .vcidx) ---
         let gen_s1 = Arc::clone(&generation);
@@ -1453,11 +1738,17 @@ impl RvcVoiceProcessor {
                         continue;
                     }
 
-                    match rt_s1.run_stage1_features(&rolling_16k, &voice_s1) {
+                    match rt_s1.run_stage1_features_instrumented(
+                        &rolling_16k,
+                        &voice_s1,
+                        job.block_id,
+                        &sender_s1,
+                    ) {
                         Ok((feats, s1_timings)) => {
                             if job.generation == gen_s1.load(Ordering::Acquire) {
                                 let _ = s2_tx.send(Stage2Job::Voice {
                                     generation: job.generation,
+                                    block_id: job.block_id,
                                     audio_16k: rolling_16k.clone(),
                                     stream_sr: job.stream_sr,
                                     feats,
@@ -1466,6 +1757,7 @@ impl RvcVoiceProcessor {
                             }
                         }
                         Err(err) => {
+                            let _ = rt_s1.telemetry.try_drain_scope(scope);
                             vc_core::log_error(
                                 "rvc-engine",
                                 format!("Ошибка извлечения признаков ({})", voice_s1.name),
@@ -1525,6 +1817,7 @@ impl RvcVoiceProcessor {
                         }
                         Stage2Job::Voice {
                             generation: jgen,
+                            block_id,
                             audio_16k,
                             stream_sr,
                             feats,
@@ -1540,7 +1833,13 @@ impl RvcVoiceProcessor {
                             }
 
                             let t_s2_total = Instant::now();
-                            match rt_s2.run_stage2_generator(feats, &voice_s2, &mut rng) {
+                            match rt_s2.run_stage2_generator_instrumented(
+                                feats,
+                                &voice_s2,
+                                &mut rng,
+                                block_id,
+                                &sender_s2,
+                            ) {
                                 Ok((mut raw_audio, gen_ms)) => {
                                     apply_rms_envelope(
                                         &audio_16k,
@@ -1572,21 +1871,24 @@ impl RvcVoiceProcessor {
                                     let tgt_ms_now =
                                         f32::from_bits(target_fifo_s2.load(Ordering::Relaxed));
 
-                                    if let Ok(mut st) = rt_s2.live_stats.lock() {
-                                        st.active_voice = voice_s2.name.clone();
-                                        st.stage1_ms = s1_timings.stage1_ms;
-                                        st.vec_ms = s1_timings.contentvec_ms;
-                                        st.f0_ms = s1_timings.f0_ms;
-                                        st.index_ms = s1_timings.index_ms;
-                                        st.stage2_ms = gen_ms;
-                                        st.e2e_ms = e2e_ms;
-                                        st.fifo_ms = fifo_ms_now;
-                                        st.target_fifo_ms = tgt_ms_now;
-                                        st.pipe_rtf = pipe_rtf_now;
-                                        st.block_ms = block_ms;
-                                        st.underruns = ur_now;
-                                        st.chunks_processed = st.chunks_processed.saturating_add(1);
-                                        st.gen_backend = voice_s2.backend.to_string();
+                                    if should_update_live_stats(scope) {
+                                        if let Ok(mut st) = rt_s2.live_stats.lock() {
+                                            st.active_voice = voice_s2.name.clone();
+                                            st.stage1_ms = s1_timings.stage1_ms;
+                                            st.vec_ms = s1_timings.contentvec_ms;
+                                            st.f0_ms = s1_timings.f0_ms;
+                                            st.index_ms = s1_timings.index_ms;
+                                            st.stage2_ms = gen_ms;
+                                            st.e2e_ms = e2e_ms;
+                                            st.fifo_ms = fifo_ms_now;
+                                            st.target_fifo_ms = tgt_ms_now;
+                                            st.pipe_rtf = pipe_rtf_now;
+                                            st.block_ms = block_ms;
+                                            st.underruns = ur_now;
+                                            st.chunks_processed =
+                                                st.chunks_processed.saturating_add(1);
+                                            st.gen_backend = voice_s2.backend.to_string();
+                                        }
                                     }
                                     if log_counter == 1 || log_counter.is_multiple_of(25) {
                                         println!(
@@ -1660,6 +1962,7 @@ impl RvcVoiceProcessor {
                                     }
                                 }
                             }
+                            let _ = rt_s2.telemetry.try_drain_scope(scope);
                         }
                     }
                 }
@@ -1688,6 +1991,7 @@ impl RvcVoiceProcessor {
             fifo_ms_bits,
             target_fifo_ms_bits,
             generation,
+            next_block_id,
             pending_s1,
             s1_tx: Some(s1_tx),
             res_rx,
@@ -1813,10 +2117,12 @@ impl VoiceProcessor for RvcVoiceProcessor {
                 .collect();
 
             if let Some(ref tx) = self.s1_tx {
+                let block_id = self.next_block_id.fetch_add(1, Ordering::Relaxed);
                 let overloaded = self.pending_s1.load(Ordering::Acquire) >= 6;
                 self.pending_s1.fetch_add(1, Ordering::AcqRel);
                 let _ = tx.send(Stage1Job {
                     generation: cur_gen,
+                    block_id,
                     block_mono: if overloaded { Vec::new() } else { block_mono },
                     seed_context_mono: self.pending_seed_context.take(),
                     stream_sr: sr,
@@ -2010,6 +2316,48 @@ impl RvcProcessorFactory {
         }
     }
 
+    pub fn telemetry_stage_snapshot(
+        &self,
+        scope: TelemetryScope,
+        stage: TelemetryStage,
+    ) -> StageStatsSnapshot {
+        match &self.runtime {
+            Some(rt) => rt.telemetry_stage_snapshot(scope, stage),
+            None => StageStatsSnapshot {
+                count: 0,
+                window_len: 0,
+                capacity: DEFAULT_STAGE_CAPACITY,
+                evicted: 0,
+                mean_us: None,
+                p50_us: None,
+                p95_us: None,
+                p99_us: None,
+                max_us: None,
+                errors: 0,
+                skipped: 0,
+            },
+        }
+    }
+
+    pub fn telemetry_dropped_events(&self, scope: TelemetryScope) -> u64 {
+        match &self.runtime {
+            Some(rt) => rt.telemetry_dropped_events(scope),
+            None => 0,
+        }
+    }
+
+    pub fn set_telemetry_enabled(&self, enabled: bool) {
+        if let Some(ref rt) = self.runtime {
+            rt.set_telemetry_enabled(enabled);
+        }
+    }
+
+    pub fn reset_telemetry(&self, scope: TelemetryScope) {
+        if let Some(ref rt) = self.runtime {
+            rt.reset_telemetry(scope);
+        }
+    }
+
     /// Собирает процессор для Тестовой студии (30 сек) и возвращает handle `RvcLiveParams`
     /// для изменения тона, похожести и защиты согласных в реальном времени без перезагрузки.
     pub fn build_studio_processor(
@@ -2051,7 +2399,11 @@ impl RvcProcessorFactory {
                     return Err(msg);
                 }
                 let live = Arc::clone(&asset.live_params);
-                let proc = Box::new(RvcVoiceProcessor::new(Arc::clone(rt), Arc::new(asset)));
+                let proc = Box::new(RvcVoiceProcessor::new_with_scope(
+                    Arc::clone(rt),
+                    Arc::new(asset),
+                    TelemetryScope::Studio,
+                ));
                 Ok((proc, live))
             }
         }
@@ -2343,7 +2695,9 @@ impl RvcProcessorFactory {
             let mut total_score = 0.0f32;
             let mut valid = 0usize;
             for excerpt in &probe_excerpts {
-                if let Ok((mut raw_out, _)) = rt.run_rvc_chunk(excerpt, &asset, &mut rng) {
+                if let Ok((mut raw_out, _)) =
+                    rt.run_rvc_chunk_in_scope(excerpt, &asset, &mut rng, TelemetryScope::Studio)
+                {
                     apply_rms_envelope(excerpt, &mut raw_out, 0.68);
                     let (_db, _clip, sc) = eval_audio_quality(&raw_out);
                     total_score += sc;
@@ -2384,7 +2738,9 @@ impl RvcProcessorFactory {
                 let mut total_score = 0.0f32;
                 let mut valid = 0usize;
                 for excerpt in &probe_excerpts {
-                    if let Ok((mut raw_out, _)) = rt.run_rvc_chunk(excerpt, &asset, &mut rng) {
+                    if let Ok((mut raw_out, _)) =
+                    rt.run_rvc_chunk_in_scope(excerpt, &asset, &mut rng, TelemetryScope::Studio)
+                {
                         apply_rms_envelope(excerpt, &mut raw_out, 0.68);
                         let (_db, _clip, sc) = eval_audio_quality(&raw_out);
                         total_score += sc;
@@ -2420,7 +2776,12 @@ impl RvcProcessorFactory {
         let mut max_peak = 0.0f32;
         let mut max_clip_ratio = 0.0f32;
         for (_, a) in &analyses {
-            if let Ok((mut raw_out, _)) = rt.run_rvc_chunk(&a.voiced_excerpt_16k, &asset, &mut rng)
+            if let Ok((mut raw_out, _)) = rt.run_rvc_chunk_in_scope(
+                &a.voiced_excerpt_16k,
+                &asset,
+                &mut rng,
+                TelemetryScope::Studio,
+            )
             {
                 apply_rms_envelope(&a.voiced_excerpt_16k, &mut raw_out, best_rms_mix);
                 if !raw_out.is_empty() {
@@ -2518,7 +2879,11 @@ impl ProcessorFactory for RvcProcessorFactory {
                             );
                             return self.fallback.unavailable(reason);
                         }
-                        Box::new(RvcVoiceProcessor::new(Arc::clone(rt), Arc::new(asset)))
+                        Box::new(RvcVoiceProcessor::new_with_scope(
+                            Arc::clone(rt),
+                            Arc::new(asset),
+                            TelemetryScope::Live,
+                        ))
                     }
                     Err(err) => {
                         vc_core::log_error(
@@ -2613,5 +2978,147 @@ mod cushion_tests {
         assert!((init_60_yin - 125.0).abs() < 0.01);
         let fast_60_yin = compute_dynamic_cushion_ms(60, false, 40.0, 0.0);
         assert!((fast_60_yin - 95.0).abs() < 0.01);
+    }
+}
+
+#[cfg(test)]
+mod telemetry_integration_tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    fn make_empty_runtime(tag: &str) -> SharedRvcRuntime {
+        let dir = std::env::temp_dir().join(format!(
+            "vc_rvc_telemetry_empty_{}_{}",
+            tag,
+            std::process::id()
+        ));
+        let cfg = RvcGlobalConfig {
+            base_models_dir: dir.join("no_models").to_string_lossy().into_owned(),
+            use_rmvpe: false,
+            ..RvcGlobalConfig::default()
+        };
+        let rt = SharedRvcRuntime::load(&dir, cfg).expect("load empty runtime without ONNX");
+        assert!(!rt.has_encoder(768));
+        assert!(!rt.has_encoder(256));
+        rt
+    }
+
+    #[test]
+    fn test_shared_runtime_block_id_is_unique_across_threads() {
+        let rt = Arc::new(make_empty_runtime("block_id"));
+
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let rt_c = Arc::clone(&rt);
+                thread::spawn(move || {
+                    (0..100).map(|_| rt_c.next_block_id()).collect::<Vec<u64>>()
+                })
+            })
+            .collect();
+
+        let mut all = HashSet::with_capacity(400);
+        for h in handles {
+            for id in h.join().expect("thread join") {
+                assert!(id >= 1);
+                assert!(all.insert(id), "duplicate block_id: {id}");
+            }
+        }
+        assert_eq!(all.len(), 400);
+    }
+
+    #[test]
+    fn test_missing_encoder_records_error_and_drains_synchronously() {
+        let rt = make_empty_runtime("missing_encoder");
+
+        let res = {
+            let _drain = DrainOnDrop {
+                telemetry: &rt.telemetry,
+                scope: TelemetryScope::Bench,
+            };
+            let block_id = rt.next_block_id();
+            rt.select_encoder(768, block_id, rt.telemetry.sender_ref(TelemetryScope::Bench))
+        };
+        assert!(res.is_err());
+
+        let snap = rt.telemetry_stage_snapshot(TelemetryScope::Bench, TelemetryStage::ContentVec);
+        assert_eq!(snap.count, 0);
+        assert_eq!(snap.errors, 1);
+        assert_eq!(snap.total_events(), 1);
+        assert_eq!(snap.mean_us, None);
+        assert_eq!(snap.p50_us, None);
+        assert_eq!(snap.max_us, None);
+
+        let live_snap =
+            rt.telemetry_stage_snapshot(TelemetryScope::Live, TelemetryStage::ContentVec);
+        assert_eq!(live_snap.total_events(), 0);
+    }
+
+    #[test]
+    fn test_stage1_scoped_thread_panic_records_error_without_unwinding() {
+        let rt = make_empty_runtime("scoped_panic");
+        let block_id = rt.next_block_id();
+        let sender = rt.telemetry.sender(TelemetryScope::Live);
+
+        let (vec_join, f0_join) = thread::scope(|scope| {
+            let h_vec = scope.spawn(|| -> Stage1VecRaw {
+                panic!("simulated ContentVec panic");
+            });
+            let h_f0 = scope.spawn(|| -> Stage1F0Raw {
+                Stage1F0Raw {
+                    result: Ok((vec![1], vec![0.0])),
+                    dur_us: 0,
+                    skipped: true,
+                }
+            });
+            (h_vec.join(), h_f0.join())
+        });
+
+        let (vec_res, f0_res) = resolve_stage1_join_results(vec_join, f0_join, block_id, &sender);
+        assert!(vec_res.is_err());
+        assert!(f0_res.is_ok());
+
+        let cv = rt.telemetry_stage_snapshot(TelemetryScope::Live, TelemetryStage::ContentVec);
+        assert_eq!(cv.count, 0);
+        assert_eq!(cv.errors, 1);
+        assert_eq!(cv.total_events(), 1);
+        assert_eq!(cv.mean_us, None);
+        assert_eq!(cv.p50_us, None);
+        assert_eq!(cv.max_us, None);
+
+        let f0 = rt.telemetry_stage_snapshot(TelemetryScope::Live, TelemetryStage::F0);
+        assert_eq!(f0.count, 0);
+        assert_eq!(f0.skipped, 1);
+        assert_eq!(f0.errors, 0);
+        assert_eq!(f0.total_events(), 1);
+        assert_eq!(f0.mean_us, None);
+    }
+
+    #[test]
+    fn test_live_stats_scope_guard_and_studio_bench_isolation() {
+        assert!(should_update_live_stats(TelemetryScope::Live));
+        assert!(!should_update_live_stats(TelemetryScope::Studio));
+        assert!(!should_update_live_stats(TelemetryScope::Bench));
+
+        let rt = make_empty_runtime("isolation");
+        {
+            let _drain = DrainOnDrop {
+                telemetry: &rt.telemetry,
+                scope: TelemetryScope::Studio,
+            };
+            let id = rt.next_block_id();
+            let _ = rt.select_encoder(256, id, rt.telemetry.sender_ref(TelemetryScope::Studio));
+        }
+
+        let studio =
+            rt.telemetry_stage_snapshot(TelemetryScope::Studio, TelemetryStage::ContentVec);
+        let live = rt.telemetry_stage_snapshot(TelemetryScope::Live, TelemetryStage::ContentVec);
+        let bench = rt.telemetry_stage_snapshot(TelemetryScope::Bench, TelemetryStage::ContentVec);
+
+        assert_eq!(studio.errors, 1);
+        assert_eq!(live.total_events(), 0);
+        assert_eq!(bench.total_events(), 0);
+
+        let live_stats = rt.live_stats.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(live_stats.chunks_processed, 0);
     }
 }
