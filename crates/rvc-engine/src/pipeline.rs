@@ -11,9 +11,9 @@ use ort::session::Session;
 use ort::value::Tensor;
 use serde::Deserialize;
 use vc_core::{
-    DefaultProcessorFactory, ProcessorFactory, RvcGlobalConfig, StageOutcome, StageStatsSnapshot,
-    TelemetryCollector, TelemetryScope, TelemetrySender, TelemetryStage, VoiceEngineConfig,
-    VoiceProcessor, VoiceProfile, DEFAULT_STAGE_CAPACITY,
+    DefaultProcessorFactory, F0SubStage, ProcessorFactory, RvcGlobalConfig, StageOutcome,
+    StageStatsSnapshot, TelemetryCollector, TelemetryScope, TelemetrySender, TelemetryStage,
+    VoiceEngineConfig, VoiceProcessor, VoiceProfile, DEFAULT_STAGE_CAPACITY,
 };
 
 use crate::audio::{resample_mono, HighPass80Hz, SolaStitcher, StreamingResampler};
@@ -707,10 +707,50 @@ struct Stage1VecRaw {
     dur_us: u64,
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+struct F0SubTimings {
+    mel_us: Option<u64>,
+    lock_wait_us: Option<u64>,
+    ort_inference_us: Option<u64>,
+    extraction_us: Option<u64>,
+    decode_us: Option<u64>,
+    quantize_us: Option<u64>,
+    yin_us: Option<u64>,
+    failed_stage: Option<F0SubStage>,
+}
+
+impl F0SubTimings {
+    fn record_into(&self, block_id: u64, telemetry: &TelemetrySender) {
+        let completed = [
+            (F0SubStage::Mel, self.mel_us),
+            (F0SubStage::LockWait, self.lock_wait_us),
+            (F0SubStage::OrtInference, self.ort_inference_us),
+            (F0SubStage::Extraction, self.extraction_us),
+            (F0SubStage::Decode, self.decode_us),
+            (F0SubStage::Quantize, self.quantize_us),
+            (F0SubStage::Yin, self.yin_us),
+        ];
+        for (stage, maybe_us) in completed {
+            if let Some(us) = maybe_us {
+                telemetry.record_f0_sub(block_id, stage, us, StageOutcome::Ok);
+            }
+        }
+        if let Some(failed) = self.failed_stage {
+            telemetry.record_f0_sub(block_id, failed, 0, StageOutcome::Error);
+        }
+    }
+}
+
+#[inline]
+fn elapsed_us(start: Instant, end: Instant) -> u64 {
+    u64::try_from(end.saturating_duration_since(start).as_micros()).unwrap_or(u64::MAX)
+}
+
 struct Stage1F0Raw {
     result: Result<(Vec<i64>, Vec<f32>), String>,
     dur_us: u64,
     skipped: bool,
+    sub_timings: F0SubTimings,
 }
 
 struct DrainOnDrop<'a> {
@@ -781,20 +821,24 @@ fn resolve_stage1_join_results(
             result: Ok((pitch, pitchf)),
             dur_us,
             skipped,
+            sub_timings,
         }) => {
             if skipped {
                 telemetry.record_stage(block_id, TelemetryStage::F0, 0, StageOutcome::Skipped);
             } else {
                 telemetry.record_stage(block_id, TelemetryStage::F0, dur_us, StageOutcome::Ok);
+                sub_timings.record_into(block_id, telemetry);
             }
             Ok((pitch, pitchf, (dur_us as f32) / 1000.0))
         }
         Ok(Stage1F0Raw {
             result: Err(err),
             dur_us,
+            sub_timings,
             ..
         }) => {
             telemetry.record_stage(block_id, TelemetryStage::F0, dur_us, StageOutcome::Error);
+            sub_timings.record_into(block_id, telemetry);
             Err(err)
         }
         Err(_) => {
@@ -1013,6 +1057,29 @@ impl SharedRvcRuntime {
         self.telemetry.stage_snapshot(scope, stage)
     }
 
+    pub fn telemetry_f0_sub_snapshot(
+        &self,
+        scope: TelemetryScope,
+        sub_stage: F0SubStage,
+    ) -> StageStatsSnapshot {
+        self.telemetry.f0_sub_snapshot(scope, sub_stage)
+    }
+
+    pub fn f0_profile_summary(&self) -> String {
+        let (block_ms, extra_ms, _right_pad, _fade, _search, window_ms) =
+            compute_window_params(&self.cfg);
+        let raw_frames = ((window_ms as usize) * 16) / 160 + 1;
+        let padded_frames = raw_frames.div_ceil(32) * 32;
+        let backend = match self.rmvpe.as_ref() {
+            Some((_, b)) => format!("RMVPE ({})", b),
+            None => "YIN-CPU".to_string(),
+        };
+        format!(
+            "{} | block={} мс, extra={} мс, окно={} мс (mel={}→{} кадров)",
+            backend, block_ms, extra_ms, window_ms, raw_frames, padded_frames
+        )
+    }
+
     pub fn telemetry_dropped_events(&self, scope: TelemetryScope) -> u64 {
         self.telemetry.dropped_events(scope)
     }
@@ -1129,37 +1196,101 @@ impl SharedRvcRuntime {
                         result: Ok((pitch, pitchf)),
                         dur_us: 0,
                         skipped: true,
+                        sub_timings: F0SubTimings::default(),
                     };
                 }
-                let t0 = Instant::now();
-                let result = (|| -> Result<(Vec<i64>, Vec<f32>), String> {
-                    let f0_hz = if let Some((ref rmvpe_mutex, _)) = self.rmvpe {
-                        let (mel_data, _raw_t, pad_t) = self.mel.compute_mel(audio_16k);
-                        let mel_t = Tensor::from_array((vec![1i64, 128, pad_t as i64], mel_data))
-                            .map_err(|e| e.to_string())?;
-                        let hidden = {
-                            let mut guard = rmvpe_mutex.lock().unwrap_or_else(|e| e.into_inner());
-                            let outputs = guard
-                                .run(ort::inputs!["input" => mel_t])
-                                .map_err(|e| format!("RMVPE run error: {}", e))?;
-                            let (_shape, data) = outputs["output"]
-                                .try_extract_tensor::<f32>()
-                                .map_err(|e| format!("RMVPE extract error: {}", e))?;
-                            data.to_vec()
-                        };
-                        self.mel.decode_f0(&hidden, target_frames, 0.03)
-                    } else {
-                        estimate_f0_yin(audio_16k, target_frames)
+                let t_total_start = Instant::now();
+                let mut sub = F0SubTimings::default();
+                if let Some((ref rmvpe_mutex, _)) = self.rmvpe {
+                    let (mel_data, _raw_t, pad_t) = self.mel.compute_mel(audio_16k);
+                    let t_mel_end = Instant::now();
+                    sub.mel_us = Some(elapsed_us(t_total_start, t_mel_end));
+
+                    let mel_t = match Tensor::from_array((
+                        vec![1i64, 128, pad_t as i64],
+                        mel_data,
+                    )) {
+                        Ok(t) => t,
+                        Err(e) => {
+                            return Stage1F0Raw {
+                                result: Err(e.to_string()),
+                                dur_us: elapsed_us(t_total_start, Instant::now()),
+                                skipped: false,
+                                sub_timings: sub,
+                            };
+                        }
                     };
+
+                    let hidden = {
+                        let t_lock_start = Instant::now();
+                        let mut guard = rmvpe_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                        let t_lock_end = Instant::now();
+                        sub.lock_wait_us = Some(elapsed_us(t_lock_start, t_lock_end));
+
+                        let outputs = match guard.run(ort::inputs!["input" => mel_t]) {
+                            Ok(out) => out,
+                            Err(e) => {
+                                sub.failed_stage = Some(F0SubStage::OrtInference);
+                                return Stage1F0Raw {
+                                    result: Err(format!("RMVPE run error: {}", e)),
+                                    dur_us: elapsed_us(t_total_start, Instant::now()),
+                                    skipped: false,
+                                    sub_timings: sub,
+                                };
+                            }
+                        };
+                        let t_run_end = Instant::now();
+                        sub.ort_inference_us = Some(elapsed_us(t_lock_end, t_run_end));
+
+                        let data = match outputs["output"].try_extract_tensor::<f32>() {
+                            Ok((_shape, data)) => data.to_vec(),
+                            Err(e) => {
+                                sub.failed_stage = Some(F0SubStage::Extraction);
+                                return Stage1F0Raw {
+                                    result: Err(format!("RMVPE extract error: {}", e)),
+                                    dur_us: elapsed_us(t_total_start, Instant::now()),
+                                    skipped: false,
+                                    sub_timings: sub,
+                                };
+                            }
+                        };
+                        let t_ext_end = Instant::now();
+                        sub.extraction_us = Some(elapsed_us(t_run_end, t_ext_end));
+                        data
+                    };
+
+                    let t_dec_start = Instant::now();
+                    let f0_hz = self.mel.decode_f0(&hidden, target_frames, 0.03);
+                    let t_dec_end = Instant::now();
+                    sub.decode_us = Some(elapsed_us(t_dec_start, t_dec_end));
+
                     let (pitch, pitchf) =
                         shift_and_quantize_f0(&f0_hz, voice.live_params.pitch_semitones());
-                    Ok((pitch, pitchf))
-                })();
-                let dur_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
-                Stage1F0Raw {
-                    result,
-                    dur_us,
-                    skipped: false,
+                    let t_q_end = Instant::now();
+                    sub.quantize_us = Some(elapsed_us(t_dec_end, t_q_end));
+
+                    Stage1F0Raw {
+                        result: Ok((pitch, pitchf)),
+                        dur_us: elapsed_us(t_total_start, t_q_end),
+                        skipped: false,
+                        sub_timings: sub,
+                    }
+                } else {
+                    let f0_hz = estimate_f0_yin(audio_16k, target_frames);
+                    let t_yin_end = Instant::now();
+                    sub.yin_us = Some(elapsed_us(t_total_start, t_yin_end));
+
+                    let (pitch, pitchf) =
+                        shift_and_quantize_f0(&f0_hz, voice.live_params.pitch_semitones());
+                    let t_q_end = Instant::now();
+                    sub.quantize_us = Some(elapsed_us(t_yin_end, t_q_end));
+
+                    Stage1F0Raw {
+                        result: Ok((pitch, pitchf)),
+                        dur_us: elapsed_us(t_total_start, t_q_end),
+                        skipped: false,
+                        sub_timings: sub,
+                    }
                 }
             });
 
@@ -2362,6 +2493,36 @@ impl RvcProcessorFactory {
         self.runtime.is_some()
     }
 
+    pub fn telemetry_f0_sub_snapshot(
+        &self,
+        scope: TelemetryScope,
+        sub_stage: F0SubStage,
+    ) -> StageStatsSnapshot {
+        match &self.runtime {
+            Some(rt) => rt.telemetry_f0_sub_snapshot(scope, sub_stage),
+            None => StageStatsSnapshot {
+                count: 0,
+                window_len: 0,
+                capacity: DEFAULT_STAGE_CAPACITY,
+                evicted: 0,
+                mean_us: None,
+                p50_us: None,
+                p95_us: None,
+                p99_us: None,
+                max_us: None,
+                errors: 0,
+                skipped: 0,
+            },
+        }
+    }
+
+    pub fn f0_profile_summary(&self) -> String {
+        match &self.runtime {
+            Some(rt) => rt.f0_profile_summary(),
+            None => "RVC не инициализирован".to_string(),
+        }
+    }
+
     pub fn reset_telemetry(&self, scope: TelemetryScope) {
         if let Some(ref rt) = self.runtime {
             rt.reset_telemetry(scope);
@@ -3078,6 +3239,7 @@ mod telemetry_integration_tests {
                     result: Ok((vec![1], vec![0.0])),
                     dur_us: 0,
                     skipped: true,
+                    sub_timings: F0SubTimings::default(),
                 }
             });
             (h_vec.join(), h_f0.join())
@@ -3134,10 +3296,8 @@ mod telemetry_integration_tests {
 
     #[test]
     fn test_factory_readonly_telemetry_getters() {
-        let dir = std::env::temp_dir().join(format!(
-            "vc_rvc_factory_getters_{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("vc_rvc_factory_getters_{}", std::process::id()));
         let cfg = RvcGlobalConfig {
             base_models_dir: dir.join("no_models").to_string_lossy().into_owned(),
             use_rmvpe: false,
@@ -3152,5 +3312,166 @@ mod telemetry_integration_tests {
 
         factory.set_telemetry_enabled(true);
         assert!(factory.is_telemetry_enabled());
+    }
+
+    #[test]
+    fn test_f0_sub_rmvpe_records_all_six_substages_without_yin() {
+        let rt = make_empty_runtime("f0_sub_rmvpe");
+        let block_id = rt.next_block_id();
+        let sender = rt.telemetry.sender(TelemetryScope::Live);
+
+        let vec_join: thread::Result<Stage1VecRaw> = Ok(Stage1VecRaw {
+            result: Ok((vec![0.0; 768], 1)),
+            dur_us: 10_000,
+        });
+        let f0_join: thread::Result<Stage1F0Raw> = Ok(Stage1F0Raw {
+            result: Ok((vec![1], vec![0.0])),
+            dur_us: 92_000,
+            skipped: false,
+            sub_timings: F0SubTimings {
+                mel_us: Some(2_500),
+                lock_wait_us: Some(50),
+                ort_inference_us: Some(87_000),
+                extraction_us: Some(450),
+                decode_us: Some(1_100),
+                quantize_us: Some(100),
+                yin_us: None,
+                failed_stage: None,
+            },
+        });
+
+        let (v_res, f_res) = resolve_stage1_join_results(vec_join, f0_join, block_id, &sender);
+        assert!(v_res.is_ok());
+        assert!(f_res.is_ok());
+
+        let f0 = rt.telemetry_stage_snapshot(TelemetryScope::Live, TelemetryStage::F0);
+        assert_eq!(f0.count, 1);
+        assert_eq!(f0.mean_us, Some(92_000.0));
+
+        let mut sum_mean = 0.0f64;
+        for sub in F0SubStage::RMVPE_STAGES {
+            let s = rt.telemetry_f0_sub_snapshot(TelemetryScope::Live, sub);
+            assert_eq!(s.count, 1);
+            assert_eq!(s.errors, 0);
+            sum_mean += s.mean_us.expect("RMVPE sub-stage must have mean");
+        }
+        assert!(sum_mean <= f0.mean_us.unwrap());
+
+        let yin = rt.telemetry_f0_sub_snapshot(TelemetryScope::Live, F0SubStage::Yin);
+        assert_eq!(yin.total_events(), 0);
+        assert_eq!(yin.mean_us, None);
+    }
+
+    #[test]
+    fn test_f0_sub_yin_fallback_stays_separate_from_rmvpe() {
+        let rt = make_empty_runtime("f0_sub_yin");
+        let block_id = rt.next_block_id();
+        let sender = rt.telemetry.sender(TelemetryScope::Bench);
+
+        let vec_join: thread::Result<Stage1VecRaw> = Ok(Stage1VecRaw {
+            result: Ok((vec![0.0; 768], 1)),
+            dur_us: 8_000,
+        });
+        let f0_join: thread::Result<Stage1F0Raw> = Ok(Stage1F0Raw {
+            result: Ok((vec![1], vec![0.0])),
+            dur_us: 3_200,
+            skipped: false,
+            sub_timings: F0SubTimings {
+                yin_us: Some(3_050),
+                quantize_us: Some(120),
+                ..F0SubTimings::default()
+            },
+        });
+
+        let (v_res, f_res) = resolve_stage1_join_results(vec_join, f0_join, block_id, &sender);
+        assert!(v_res.is_ok());
+        assert!(f_res.is_ok());
+
+        let yin = rt.telemetry_f0_sub_snapshot(TelemetryScope::Bench, F0SubStage::Yin);
+        let quant = rt.telemetry_f0_sub_snapshot(TelemetryScope::Bench, F0SubStage::Quantize);
+        assert_eq!(yin.count, 1);
+        assert_eq!(yin.p50_us, Some(3_050));
+        assert_eq!(quant.count, 1);
+        assert_eq!(quant.p50_us, Some(120));
+
+        for rmvpe_only in [
+            F0SubStage::Mel,
+            F0SubStage::LockWait,
+            F0SubStage::OrtInference,
+            F0SubStage::Extraction,
+            F0SubStage::Decode,
+        ] {
+            let s = rt.telemetry_f0_sub_snapshot(TelemetryScope::Bench, rmvpe_only);
+            assert_eq!(s.total_events(), 0);
+            assert_eq!(s.mean_us, None);
+        }
+    }
+
+    #[test]
+    fn test_f0_sub_partial_error_preserves_completed_substages() {
+        let rt = make_empty_runtime("f0_sub_partial_err");
+        let block_id = rt.next_block_id();
+        let sender = rt.telemetry.sender(TelemetryScope::Live);
+
+        let vec_join: thread::Result<Stage1VecRaw> = Ok(Stage1VecRaw {
+            result: Ok((vec![0.0; 768], 1)),
+            dur_us: 9_000,
+        });
+        let f0_join: thread::Result<Stage1F0Raw> = Ok(Stage1F0Raw {
+            result: Err("RMVPE run error: simulated".to_string()),
+            dur_us: 4_500,
+            skipped: false,
+            sub_timings: F0SubTimings {
+                mel_us: Some(2_100),
+                lock_wait_us: Some(40),
+                failed_stage: Some(F0SubStage::OrtInference),
+                ..F0SubTimings::default()
+            },
+        });
+
+        let (v_res, f_res) = resolve_stage1_join_results(vec_join, f0_join, block_id, &sender);
+        assert!(v_res.is_ok());
+        assert!(f_res.is_err());
+
+        let f0 = rt.telemetry_stage_snapshot(TelemetryScope::Live, TelemetryStage::F0);
+        assert_eq!(f0.count, 0);
+        assert_eq!(f0.errors, 1);
+
+        let mel = rt.telemetry_f0_sub_snapshot(TelemetryScope::Live, F0SubStage::Mel);
+        let lock = rt.telemetry_f0_sub_snapshot(TelemetryScope::Live, F0SubStage::LockWait);
+        let ort = rt.telemetry_f0_sub_snapshot(TelemetryScope::Live, F0SubStage::OrtInference);
+        let ext = rt.telemetry_f0_sub_snapshot(TelemetryScope::Live, F0SubStage::Extraction);
+        let dec = rt.telemetry_f0_sub_snapshot(TelemetryScope::Live, F0SubStage::Decode);
+
+        assert_eq!(mel.count, 1);
+        assert_eq!(mel.p50_us, Some(2_100));
+        assert_eq!(lock.count, 1);
+        assert_eq!(lock.p50_us, Some(40));
+        assert_eq!(ort.count, 0);
+        assert_eq!(ort.errors, 1);
+        assert_eq!(ext.total_events(), 0);
+        assert_eq!(dec.total_events(), 0);
+    }
+
+    #[test]
+    fn test_f0_profile_summary_reflects_actual_config() {
+        let dir =
+            std::env::temp_dir().join(format!("vc_rvc_f0_profile_cfg_{}", std::process::id()));
+        let cfg = RvcGlobalConfig {
+            base_models_dir: dir.join("no_models").to_string_lossy().into_owned(),
+            use_rmvpe: false,
+            block_ms: 80,
+            extra_context_ms: 100,
+            cpu_threads: 8,
+            index_nprobe: 4,
+            ..RvcGlobalConfig::default()
+        };
+        let rt = SharedRvcRuntime::load(&dir, cfg).expect("load runtime with 80/100 config");
+        let summary = rt.f0_profile_summary();
+        assert!(summary.contains("YIN-CPU"));
+        assert!(summary.contains("block=80 мс"));
+        assert!(summary.contains("extra=100 мс"));
+        assert!(summary.contains("окно=240 мс"));
+        assert!(summary.contains("mel=25→32 кадров"));
     }
 }

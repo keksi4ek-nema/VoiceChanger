@@ -23,9 +23,9 @@ pub use hash::{normalize_sha256, sha256_file, sha256_hex};
 pub use pool::{ActivePoolRuntime, SlotInfo, ACTIVE_POOL_SIZE};
 pub use processor::{DefaultProcessorFactory, ProcessorFactory, VoiceProcessor};
 pub use telemetry::{
-    StageEvent, StageOutcome, StageStats, StageStatsSnapshot, TelemetryCollector, TelemetryScope,
-    TelemetrySender, TelemetryStage, TelemetryStore, DEFAULT_EVENT_QUEUE_CAPACITY,
-    DEFAULT_STAGE_CAPACITY,
+    F0SubEvent, F0SubStage, F0SubStore, StageEvent, StageOutcome, StageStats, StageStatsSnapshot,
+    TelemetryCollector, TelemetryScope, TelemetrySender, TelemetryStage, TelemetryStore,
+    DEFAULT_EVENT_QUEUE_CAPACITY, DEFAULT_STAGE_CAPACITY,
 };
 pub use wasapi::{
     ensure_real_playback_default, explain_wasapi_hr, find_vbcable_endpoints,

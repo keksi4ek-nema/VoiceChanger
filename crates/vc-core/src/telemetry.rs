@@ -358,16 +358,143 @@ impl Default for TelemetryStore {
     }
 }
 
+/// Детализированные подэтапы внутри измерения `TelemetryStage::F0`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum F0SubStage {
+    Mel,
+    LockWait,
+    OrtInference,
+    Extraction,
+    Decode,
+    Quantize,
+    Yin,
+}
+
+impl F0SubStage {
+    pub const COUNT: usize = 7;
+    pub const ALL: [F0SubStage; Self::COUNT] = [
+        F0SubStage::Mel,
+        F0SubStage::LockWait,
+        F0SubStage::OrtInference,
+        F0SubStage::Extraction,
+        F0SubStage::Decode,
+        F0SubStage::Quantize,
+        F0SubStage::Yin,
+    ];
+    pub const RMVPE_STAGES: [F0SubStage; 6] = [
+        F0SubStage::Mel,
+        F0SubStage::LockWait,
+        F0SubStage::OrtInference,
+        F0SubStage::Extraction,
+        F0SubStage::Decode,
+        F0SubStage::Quantize,
+    ];
+    pub const YIN_STAGES: [F0SubStage; 2] = [F0SubStage::Yin, F0SubStage::Quantize];
+
+    #[inline]
+    pub const fn as_index(self) -> usize {
+        match self {
+            F0SubStage::Mel => 0,
+            F0SubStage::LockWait => 1,
+            F0SubStage::OrtInference => 2,
+            F0SubStage::Extraction => 3,
+            F0SubStage::Decode => 4,
+            F0SubStage::Quantize => 5,
+            F0SubStage::Yin => 6,
+        }
+    }
+
+    #[inline]
+    pub const fn label(self) -> &'static str {
+        match self {
+            F0SubStage::Mel => "Mel",
+            F0SubStage::LockWait => "Lock wait",
+            F0SubStage::OrtInference => "ORT inference",
+            F0SubStage::Extraction => "Extraction",
+            F0SubStage::Decode => "Decode",
+            F0SubStage::Quantize => "Quantize",
+            F0SubStage::Yin => "YIN (fallback)",
+        }
+    }
+}
+
+/// Компактное событие одного подэтапа F0 (без кучных аллокаций).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct F0SubEvent {
+    pub block_id: u64,
+    pub scope: TelemetryScope,
+    pub sub_stage: F0SubStage,
+    pub duration_us: u64,
+    pub outcome: StageOutcome,
+}
+
+impl F0SubEvent {
+    #[inline]
+    pub const fn new(
+        block_id: u64,
+        scope: TelemetryScope,
+        sub_stage: F0SubStage,
+        duration_us: u64,
+        outcome: StageOutcome,
+    ) -> Self {
+        Self {
+            block_id,
+            scope,
+            sub_stage,
+            duration_us,
+            outcome,
+        }
+    }
+}
+
+/// Автономное хранилище статистики подэтапов F0 по контурам (`TelemetryScope`).
+#[derive(Debug, Clone)]
+pub struct F0SubStore {
+    scopes: [[StageStats; F0SubStage::COUNT]; TelemetryScope::COUNT],
+}
+
+impl F0SubStore {
+    pub fn new(capacity_per_stage: usize) -> Self {
+        let scopes =
+            std::array::from_fn(|_| std::array::from_fn(|_| StageStats::new(capacity_per_stage)));
+        Self { scopes }
+    }
+
+    #[inline]
+    pub fn record(&mut self, event: F0SubEvent) {
+        self.scopes[event.scope.as_index()][event.sub_stage.as_index()]
+            .record(event.duration_us, event.outcome);
+    }
+
+    #[inline]
+    pub fn sub_snapshot(&self, scope: TelemetryScope, sub_stage: F0SubStage) -> StageStatsSnapshot {
+        self.scopes[scope.as_index()][sub_stage.as_index()].snapshot()
+    }
+
+    pub fn reset_scope(&mut self, scope: TelemetryScope) {
+        for sub in &mut self.scopes[scope.as_index()] {
+            sub.reset();
+        }
+    }
+}
+
+impl Default for F0SubStore {
+    fn default() -> Self {
+        Self::new(DEFAULT_STAGE_CAPACITY)
+    }
+}
+
 /// Ёмкость ограниченного канала событий телеметрии на один контур (`TelemetryScope`).
 pub const DEFAULT_EVENT_QUEUE_CAPACITY: usize = 2048;
 
 /// Потокобезопасный неблокирующий отправитель событий телеметрии для одного `TelemetryScope`.
-/// Реализует `Send + Sync + Clone` за счёт `std::sync::mpsc::SyncSender<StageEvent>`,
+/// Реализует `Send + Sync + Clone` за счёт `std::sync::mpsc::SyncSender`,
 /// не использует `Mutex` и никогда не блокируется при переполнении очереди.
 #[derive(Debug, Clone)]
 pub struct TelemetrySender {
     scope: TelemetryScope,
     tx: SyncSender<StageEvent>,
+    f0_tx: SyncSender<F0SubEvent>,
     enabled: Arc<AtomicBool>,
     dropped: Arc<AtomicU64>,
 }
@@ -401,18 +528,39 @@ impl TelemetrySender {
             self.dropped.fetch_add(1, Ordering::Relaxed);
         }
     }
+
+    /// Неблокирующая отправка события подэтапа F0. При переполнении очереди событие
+    /// отбрасывается, а счётчик `dropped_events` контура увеличивается.
+    #[inline]
+    pub fn record_f0_sub(
+        &self,
+        block_id: u64,
+        sub_stage: F0SubStage,
+        duration_us: u64,
+        outcome: StageOutcome,
+    ) {
+        if !self.enabled.load(Ordering::Relaxed) {
+            return;
+        }
+        let event = F0SubEvent::new(block_id, self.scope, sub_stage, duration_us, outcome);
+        if self.f0_tx.try_send(event).is_err() {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+        }
+    }
 }
 
 /// Потокобезопасный сборщик событий телеметрии без фоновых потоков.
-/// Для каждого `TelemetryScope` используется отдельный ограниченный `mpsc::sync_channel`.
+/// Для каждого `TelemetryScope` используются отдельные ограниченные `mpsc::sync_channel`.
 #[derive(Debug)]
 pub struct TelemetryCollector {
     queue_capacity: usize,
     enabled: Arc<AtomicBool>,
     senders: [TelemetrySender; TelemetryScope::COUNT],
     receivers: [Mutex<Receiver<StageEvent>>; TelemetryScope::COUNT],
+    f0_receivers: [Mutex<Receiver<F0SubEvent>>; TelemetryScope::COUNT],
     dropped: [Arc<AtomicU64>; TelemetryScope::COUNT],
     store: Mutex<TelemetryStore>,
+    f0_store: Mutex<F0SubStore>,
 }
 
 impl TelemetryCollector {
@@ -420,25 +568,30 @@ impl TelemetryCollector {
         let qcap = queue_capacity.max(1);
         let enabled = Arc::new(AtomicBool::new(true));
 
-        let [(s0, r0, d0), (s1, r1, d1), (s2, r2, d2)] = TelemetryScope::ALL.map(|scope| {
-            let (tx, rx) = mpsc::sync_channel::<StageEvent>(qcap);
-            let dropped = Arc::new(AtomicU64::new(0));
-            let sender = TelemetrySender {
-                scope,
-                tx,
-                enabled: Arc::clone(&enabled),
-                dropped: Arc::clone(&dropped),
-            };
-            (sender, Mutex::new(rx), dropped)
-        });
+        let [(s0, r0, fr0, d0), (s1, r1, fr1, d1), (s2, r2, fr2, d2)] =
+            TelemetryScope::ALL.map(|scope| {
+                let (tx, rx) = mpsc::sync_channel::<StageEvent>(qcap);
+                let (f0_tx, f0_rx) = mpsc::sync_channel::<F0SubEvent>(qcap);
+                let dropped = Arc::new(AtomicU64::new(0));
+                let sender = TelemetrySender {
+                    scope,
+                    tx,
+                    f0_tx,
+                    enabled: Arc::clone(&enabled),
+                    dropped: Arc::clone(&dropped),
+                };
+                (sender, Mutex::new(rx), Mutex::new(f0_rx), dropped)
+            });
 
         Self {
             queue_capacity: qcap,
             enabled,
             senders: [s0, s1, s2],
             receivers: [r0, r1, r2],
+            f0_receivers: [fr0, fr1, fr2],
             dropped: [d0, d1, d2],
             store: Mutex::new(TelemetryStore::new(stage_capacity)),
+            f0_store: Mutex::new(F0SubStore::new(stage_capacity)),
         }
     }
 
@@ -472,9 +625,7 @@ impl TelemetryCollector {
         self.dropped[scope.as_index()].load(Ordering::Relaxed)
     }
 
-    /// Неблокирующий перенос накопленных событий контура в `TelemetryStore`.
-    /// Никогда не ждёт освобождения мьютексов; число итераций ограничено `queue_capacity`.
-    pub fn try_drain_scope(&self, scope: TelemetryScope) -> usize {
+    fn try_drain_stage_scope(&self, scope: TelemetryScope) -> usize {
         let idx = scope.as_index();
         let Ok(rx) = self.receivers[idx].try_lock() else {
             return 0;
@@ -493,6 +644,33 @@ impl TelemetryCollector {
             }
         }
         drained
+    }
+
+    fn try_drain_f0_scope(&self, scope: TelemetryScope) -> usize {
+        let idx = scope.as_index();
+        let Ok(rx) = self.f0_receivers[idx].try_lock() else {
+            return 0;
+        };
+        let Ok(mut store) = self.f0_store.try_lock() else {
+            return 0;
+        };
+        let mut drained = 0usize;
+        while drained < self.queue_capacity {
+            match rx.try_recv() {
+                Ok(event) => {
+                    store.record(event);
+                    drained += 1;
+                }
+                Err(_) => break,
+            }
+        }
+        drained
+    }
+
+    /// Неблокирующий перенос накопленных событий контура в `TelemetryStore` и `F0SubStore`.
+    /// Никогда не ждёт освобождения мьютексов; число итераций ограничено `queue_capacity`.
+    pub fn try_drain_scope(&self, scope: TelemetryScope) -> usize {
+        self.try_drain_stage_scope(scope) + self.try_drain_f0_scope(scope)
     }
 
     /// Дренирует накопленные события контура и возвращает снимок статистики этапа.
@@ -520,22 +698,63 @@ impl TelemetryCollector {
         store.stage_snapshot(scope, stage)
     }
 
-    /// Очищает накопленную статистику, очередь и счётчик потерь контура.
+    /// Дренирует накопленные события подэтапов F0 контура и возвращает снимок статистики.
+    /// НЕ вызывать с критического аудиопотока.
+    pub fn f0_sub_snapshot(
+        &self,
+        scope: TelemetryScope,
+        sub_stage: F0SubStage,
+    ) -> StageStatsSnapshot {
+        let idx = scope.as_index();
+        let rx = self.f0_receivers[idx]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut store = self.f0_store.lock().unwrap_or_else(|e| e.into_inner());
+        let mut drained = 0usize;
+        while drained < self.queue_capacity {
+            match rx.try_recv() {
+                Ok(event) => {
+                    store.record(event);
+                    drained += 1;
+                }
+                Err(_) => break,
+            }
+        }
+        store.sub_snapshot(scope, sub_stage)
+    }
+
+    /// Очищает накопленную статистику, очереди (этапов и подэтапов F0) и счётчик потерь контура.
     /// НЕ вызывать с критического аудиопотока.
     pub fn reset_scope(&self, scope: TelemetryScope) {
         let idx = scope.as_index();
-        let rx = self.receivers[idx]
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
-        let mut drained = 0usize;
-        while drained < self.queue_capacity {
-            if rx.try_recv().is_err() {
-                break;
+        {
+            let rx = self.receivers[idx]
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
+            let mut drained = 0usize;
+            while drained < self.queue_capacity {
+                if rx.try_recv().is_err() {
+                    break;
+                }
+                drained += 1;
             }
-            drained += 1;
+            store.reset_scope(scope);
         }
-        store.reset_scope(scope);
+        {
+            let rx = self.f0_receivers[idx]
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut store = self.f0_store.lock().unwrap_or_else(|e| e.into_inner());
+            let mut drained = 0usize;
+            while drained < self.queue_capacity {
+                if rx.try_recv().is_err() {
+                    break;
+                }
+                drained += 1;
+            }
+            store.reset_scope(scope);
+        }
         self.dropped[idx].store(0, Ordering::Relaxed);
     }
 }
@@ -855,5 +1074,82 @@ mod collector_tests {
         assert_eq!(studio.p50_us, Some(2_000));
         assert_eq!(bench.count, 3);
         assert_eq!(bench.p50_us, Some(3_000));
+    }
+}
+
+#[cfg(test)]
+mod f0_sub_tests {
+    use super::*;
+
+    #[test]
+    fn test_f0_sub_records_drains_and_snapshots_all_variants() {
+        let collector = TelemetryCollector::new(32, 16);
+        let sender = collector.sender(TelemetryScope::Live);
+
+        for (i, sub) in F0SubStage::ALL.iter().copied().enumerate() {
+            let dur = ((i + 1) * 100) as u64;
+            sender.record_f0_sub((i + 1) as u64, sub, dur, StageOutcome::Ok);
+        }
+
+        let drained = collector.try_drain_scope(TelemetryScope::Live);
+        assert_eq!(drained, F0SubStage::COUNT);
+        assert_eq!(collector.dropped_events(TelemetryScope::Live), 0);
+
+        for (i, sub) in F0SubStage::ALL.iter().copied().enumerate() {
+            let expected = ((i + 1) * 100) as u64;
+            let snap = collector.f0_sub_snapshot(TelemetryScope::Live, sub);
+            assert_eq!(snap.count, 1);
+            assert_eq!(snap.p50_us, Some(expected));
+            assert!(!sub.label().is_empty());
+        }
+    }
+
+    #[test]
+    fn test_f0_sub_scope_isolation_and_reset() {
+        let collector = TelemetryCollector::new(16, 16);
+        let live_tx = collector.sender(TelemetryScope::Live);
+        let studio_tx = collector.sender(TelemetryScope::Studio);
+
+        live_tx.record_f0_sub(1, F0SubStage::OrtInference, 70_000, StageOutcome::Ok);
+        studio_tx.record_f0_sub(2, F0SubStage::OrtInference, 240_000, StageOutcome::Ok);
+
+        collector.reset_scope(TelemetryScope::Studio);
+
+        let studio = collector.f0_sub_snapshot(TelemetryScope::Studio, F0SubStage::OrtInference);
+        let live = collector.f0_sub_snapshot(TelemetryScope::Live, F0SubStage::OrtInference);
+        assert_eq!(studio.count, 0);
+        assert_eq!(studio.mean_us, None);
+        assert_eq!(live.count, 1);
+        assert_eq!(live.p50_us, Some(70_000));
+    }
+
+    #[test]
+    fn test_f0_sub_bounded_overflow_counts_dropped() {
+        let collector = TelemetryCollector::new(3, 16);
+        let sender = collector.sender(TelemetryScope::Live);
+
+        for i in 1u64..=8 {
+            sender.record_f0_sub(i, F0SubStage::Mel, i * 100, StageOutcome::Ok);
+        }
+
+        assert_eq!(collector.dropped_events(TelemetryScope::Live), 5);
+        let mel = collector.f0_sub_snapshot(TelemetryScope::Live, F0SubStage::Mel);
+        assert_eq!(mel.count, 3);
+        assert_eq!(mel.max_us, Some(300));
+    }
+
+    #[test]
+    fn test_f0_sub_disabled_skips_recording() {
+        let collector = TelemetryCollector::new(2, 16);
+        collector.set_enabled(false);
+        let sender = collector.sender(TelemetryScope::Bench);
+
+        for i in 1u64..=6 {
+            sender.record_f0_sub(i, F0SubStage::Yin, 500, StageOutcome::Ok);
+        }
+
+        assert_eq!(collector.dropped_events(TelemetryScope::Bench), 0);
+        let yin = collector.f0_sub_snapshot(TelemetryScope::Bench, F0SubStage::Yin);
+        assert_eq!(yin.total_events(), 0);
     }
 }
