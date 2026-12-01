@@ -9,6 +9,7 @@ mod hotkeys;
 mod hud;
 mod icons;
 mod self_test;
+mod telemetry_panel;
 mod tray_service;
 mod vbcable;
 mod voice_studio;

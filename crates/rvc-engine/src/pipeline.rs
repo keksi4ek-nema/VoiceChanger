@@ -2352,6 +2352,16 @@ impl RvcProcessorFactory {
         }
     }
 
+    pub fn is_telemetry_enabled(&self) -> bool {
+        self.runtime
+            .as_ref()
+            .is_some_and(|rt| rt.is_telemetry_enabled())
+    }
+
+    pub fn has_runtime(&self) -> bool {
+        self.runtime.is_some()
+    }
+
     pub fn reset_telemetry(&self, scope: TelemetryScope) {
         if let Some(ref rt) = self.runtime {
             rt.reset_telemetry(scope);
@@ -3120,5 +3130,27 @@ mod telemetry_integration_tests {
 
         let live_stats = rt.live_stats.lock().unwrap_or_else(|e| e.into_inner());
         assert_eq!(live_stats.chunks_processed, 0);
+    }
+
+    #[test]
+    fn test_factory_readonly_telemetry_getters() {
+        let dir = std::env::temp_dir().join(format!(
+            "vc_rvc_factory_getters_{}",
+            std::process::id()
+        ));
+        let cfg = RvcGlobalConfig {
+            base_models_dir: dir.join("no_models").to_string_lossy().into_owned(),
+            use_rmvpe: false,
+            ..RvcGlobalConfig::default()
+        };
+        let factory = RvcProcessorFactory::new(&dir, cfg);
+        assert!(factory.has_runtime());
+        assert!(factory.is_telemetry_enabled());
+
+        factory.set_telemetry_enabled(false);
+        assert!(!factory.is_telemetry_enabled());
+
+        factory.set_telemetry_enabled(true);
+        assert!(factory.is_telemetry_enabled());
     }
 }
