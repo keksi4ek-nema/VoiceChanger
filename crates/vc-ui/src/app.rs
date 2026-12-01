@@ -28,6 +28,7 @@ use crate::gfx::{
 };
 use crate::icons::{default_icon_for_profile, BuiltinIcon};
 use crate::self_test::SelfMonitor;
+use crate::telemetry_panel::TelemetryPanelState;
 use crate::voice_studio::{
     delete_studio_take_files, load_saved_takes, persist_studio_take,
     spawn_auto_calibrate_multi_job, AutoTuneJobState, SavedStudioTake, StudioPlayer, VoiceRecorder,
@@ -375,6 +376,7 @@ pub struct VoiceChangeApp {
     self_monitor: Option<SelfMonitor>,
     studio: VoiceStudioState,
     debug_filter: DebugFilter,
+    telemetry_panel: TelemetryPanelState,
 
     import_form: ImportFormState,
     converter_state: Arc<Mutex<ConverterJobState>>,
@@ -461,6 +463,8 @@ impl VoiceChangeApp {
             Arc::clone(&factory),
             Arc::clone(&flight_stop),
         );
+        let telemetry_panel =
+            TelemetryPanelState::new(factory.is_telemetry_enabled(), factory.has_runtime());
 
         let mut app = Self {
             store,
@@ -484,6 +488,7 @@ impl VoiceChangeApp {
             self_monitor: None,
             studio: init_studio,
             debug_filter: DebugFilter::All,
+            telemetry_panel,
             import_form: ImportFormState::default(),
             converter_state: Arc::new(Mutex::new(ConverterJobState::default())),
             converter_handled_finish: false,
@@ -6570,9 +6575,12 @@ impl VoiceChangeApp {
         }
     }
 
-    fn render_expert_telemetry_card(&self, ui: &mut egui::Ui) {
+    fn render_expert_telemetry_card(&mut self, ui: &mut egui::Ui) {
         let stats = self.factory.live_stats();
         let meters = self.meters.snapshot();
+        let window_visible = self.window_visible;
+        let factory = &self.factory;
+        let telemetry_panel = &mut self.telemetry_panel;
 
         card_frame().show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -6645,6 +6653,10 @@ impl VoiceChangeApp {
                 .monospace()
                 .color(TEXT_MUTED),
             );
+            ui.add_space(10.0);
+            ui.separator();
+            ui.add_space(8.0);
+            telemetry_panel.render_section(ui, factory, window_visible);
         });
     }
 
