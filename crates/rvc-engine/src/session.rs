@@ -128,6 +128,26 @@ pub fn build_ort_session(
     device_id: i32,
     cpu_threads: usize,
 ) -> Result<(Session, &'static str), String> {
+    build_ort_session_with_spinning(
+        fp32_model_path,
+        use_directml,
+        use_fp16,
+        device_id,
+        cpu_threads,
+        None,
+    )
+}
+
+/// Создаёт ONNX Runtime Session с опциональным управлением `session.intra_op.allow_spinning`
+/// для CPU-ветки (`None` = поведение по умолчанию ORT, идентичное `build_ort_session`).
+pub fn build_ort_session_with_spinning(
+    fp32_model_path: &Path,
+    use_directml: bool,
+    use_fp16: bool,
+    device_id: i32,
+    cpu_threads: usize,
+    cpu_allow_spinning: Option<bool>,
+) -> Result<(Session, &'static str), String> {
     if !fp32_model_path.exists() {
         return Err(format!("ONNX-файл не найден: {}", fp32_model_path.display()));
     }
@@ -191,6 +211,10 @@ pub fn build_ort_session(
     let cpu_session = Session::builder()
         .and_then(|b| b.with_intra_threads(threads))
         .and_then(|b| b.with_inter_threads(1))
+        .and_then(|b| match cpu_allow_spinning {
+            Some(enable) => b.with_intra_op_spinning(enable),
+            None => Ok(b),
+        })
         .and_then(|b| b.commit_from_file(fp32_model_path))
         .map_err(|e| {
             let msg = format!(

@@ -18,7 +18,7 @@ use vc_core::{
 
 use crate::audio::{resample_mono, HighPass80Hz, SolaStitcher, StreamingResampler};
 use crate::mel::{estimate_f0_yin, shift_and_quantize_f0, RmvpeMelExtractor};
-use crate::session::{build_ort_session, FastNormalRng};
+use crate::session::{build_ort_session, build_ort_session_with_spinning, FastNormalRng};
 use crate::vcidx::VcIndex;
 
 
@@ -850,6 +850,87 @@ fn resolve_stage1_join_results(
     (vec_outcome, f0_outcome)
 }
 
+const STAGE1_CPU_PROFILE_ENV: &str = "VOICECHANGE_STAGE1_CPU_PROFILE";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Stage1CpuPlan {
+    profile_name: &'static str,
+    vec_threads: usize,
+    rmvpe_threads: usize,
+    vec_allow_spinning: Option<bool>,
+    rmvpe_allow_spinning: Option<bool>,
+    unknown_env_value: bool,
+    ignored_non_cpu_parallel: bool,
+}
+
+impl Stage1CpuPlan {
+    fn allow_spinning_label(opt: Option<bool>) -> &'static str {
+        match opt {
+            None => "default (enabled)",
+            Some(true) => "true (1)",
+            Some(false) => "false (0)",
+        }
+    }
+
+    fn candidate_i(unknown_env_value: bool) -> Self {
+        Self {
+            profile_name: "candidate_i",
+            vec_threads: 6,
+            rmvpe_threads: 4,
+            vec_allow_spinning: Some(false),
+            rmvpe_allow_spinning: Some(false),
+            unknown_env_value,
+            ignored_non_cpu_parallel: false,
+        }
+    }
+}
+
+fn resolve_stage1_cpu_plan(
+    cfg: &RvcGlobalConfig,
+    vec_use_dml: bool,
+    f0_use_dml: bool,
+    raw_env: Option<&str>,
+) -> Stage1CpuPlan {
+    let cpu_parallel_both = !vec_use_dml && !f0_use_dml && cfg.use_rmvpe;
+    let baseline_parallel_threads = (cfg.cpu_threads / 2).clamp(2, 4);
+    let non_parallel_threads = cfg.cpu_threads.clamp(1, 6);
+    let trimmed = raw_env.map(str::trim).filter(|s| !s.is_empty());
+
+    if !cpu_parallel_both {
+        let is_known_profile = trimmed.is_some_and(|v| {
+            v.eq_ignore_ascii_case("candidate_i") || v.eq_ignore_ascii_case("baseline_a")
+        });
+        let unknown_env_value = trimmed.is_some() && !is_known_profile;
+        return Stage1CpuPlan {
+            profile_name: "standard",
+            vec_threads: non_parallel_threads,
+            rmvpe_threads: non_parallel_threads,
+            vec_allow_spinning: None,
+            rmvpe_allow_spinning: None,
+            unknown_env_value,
+            ignored_non_cpu_parallel: is_known_profile,
+        };
+    }
+
+    if let Some(v) = trimmed {
+        if v.eq_ignore_ascii_case("baseline_a") {
+            return Stage1CpuPlan {
+                profile_name: "baseline_a",
+                vec_threads: baseline_parallel_threads,
+                rmvpe_threads: baseline_parallel_threads,
+                vec_allow_spinning: None,
+                rmvpe_allow_spinning: None,
+                unknown_env_value: false,
+                ignored_non_cpu_parallel: false,
+            };
+        }
+        let unknown_env_value = !v.eq_ignore_ascii_case("candidate_i");
+        return Stage1CpuPlan::candidate_i(unknown_env_value);
+    }
+
+    Stage1CpuPlan::candidate_i(false)
+}
+
 pub struct SharedRvcRuntime {
     pub cfg: RvcGlobalConfig,
     pub root_dir: PathBuf,
@@ -857,6 +938,7 @@ pub struct SharedRvcRuntime {
     vec_v1: Option<(Mutex<Session>, &'static str)>,
     rmvpe: Option<(Mutex<Session>, &'static str)>,
     mel: RmvpeMelExtractor,
+    stage1_cpu_plan: Stage1CpuPlan,
     pub live_stats: Mutex<RvcLiveStats>,
     telemetry: Arc<TelemetryCollector>,
     next_block_id: Arc<AtomicU64>,
@@ -896,36 +978,74 @@ impl SharedRvcRuntime {
             _ => false,
         };
 
-        let parallel_cpu_threads = if !vec_use_dml && !f0_use_dml && cfg.use_rmvpe {
-            // ContentVec и RMVPE идут параллельно: по 4 потока на каждый (= 8 всего),
-            // чтобы оставлять свободные ядра для CS2 и системного audiodg.exe
-            (cfg.cpu_threads / 2).clamp(2, 4)
-        } else {
-            // На коротких окнах (200-240 мс) >6 потоков вызывают конкуренцию и спайки CPU
-            cfg.cpu_threads.clamp(1, 6)
-        };
+        let raw_profile_env = std::env::var(STAGE1_CPU_PROFILE_ENV).ok();
+        let stage1_cpu_plan =
+            resolve_stage1_cpu_plan(&cfg, vec_use_dml, f0_use_dml, raw_profile_env.as_deref());
+        if stage1_cpu_plan.unknown_env_value {
+            vc_core::log_warn(
+                "rvc-engine",
+                format!(
+                    "Неизвестное значение {}='{}' — используется профиль по умолчанию {} ({}/{}, allow_spinning={}).",
+                    STAGE1_CPU_PROFILE_ENV,
+                    raw_profile_env.as_deref().unwrap_or(""),
+                    stage1_cpu_plan.profile_name,
+                    stage1_cpu_plan.vec_threads,
+                    stage1_cpu_plan.rmvpe_threads,
+                    Stage1CpuPlan::allow_spinning_label(stage1_cpu_plan.vec_allow_spinning),
+                ),
+            );
+        } else if stage1_cpu_plan.ignored_non_cpu_parallel {
+            vc_core::log_warn(
+                "rvc-engine",
+                format!(
+                    "{}='{}' проигнорирован, так как Stage 1 не работает в параллельном CPU-режиме (vec_dml={}, f0_dml={}, use_rmvpe={}).",
+                    STAGE1_CPU_PROFILE_ENV,
+                    raw_profile_env.as_deref().unwrap_or(""),
+                    vec_use_dml,
+                    f0_use_dml,
+                    cfg.use_rmvpe,
+                ),
+            );
+        }
+        vc_core::log_info(
+            "rvc-engine",
+            format!(
+                "Stage1 CPU profile: {} (env={} | ContentVec: intra_op={}, allow_spinning={} | RMVPE: intra_op={}, allow_spinning={})",
+                stage1_cpu_plan.profile_name,
+                raw_profile_env.as_deref().unwrap_or("<unset>"),
+                stage1_cpu_plan.vec_threads,
+                Stage1CpuPlan::allow_spinning_label(stage1_cpu_plan.vec_allow_spinning),
+                stage1_cpu_plan.rmvpe_threads,
+                Stage1CpuPlan::allow_spinning_label(stage1_cpu_plan.rmvpe_allow_spinning),
+            ),
+        );
 
         let (_, _, _, _, _, window_ms) = compute_window_params(&cfg);
         let warmup_16k = (window_ms as usize) * 16;
 
         let vec_v2 = if v2_path.exists() {
-            let (mut sess, backend) = build_ort_session(
+            let (mut sess, backend) = build_ort_session_with_spinning(
                 &v2_path,
                 vec_use_dml,
                 false,
                 cfg.gpu_device_id,
-                parallel_cpu_threads,
+                stage1_cpu_plan.vec_threads,
+                stage1_cpu_plan.vec_allow_spinning,
             )?;
             let dummy_len = warmup_16k + 320;
             let dummy = Tensor::from_array((vec![1i64, dummy_len as i64], vec![0.0f32; dummy_len]))
                 .map_err(|e| e.to_string())?;
             let _ = sess.run(ort::inputs!["source" => dummy]);
-            println!(
-                "[rvc-engine] Базовый энкодер RVC v2 загружен ({}, threads={}): {}",
+            let v2_msg = format!(
+                "CPU-сессия ContentVec v2 загружена (profile={}, backend={}, intra_op={}, allow_spinning={}): {}",
+                stage1_cpu_plan.profile_name,
                 backend,
-                parallel_cpu_threads,
+                stage1_cpu_plan.vec_threads,
+                Stage1CpuPlan::allow_spinning_label(stage1_cpu_plan.vec_allow_spinning),
                 v2_path.display()
             );
+            vc_core::log_info("rvc-engine", &v2_msg);
+            println!("[rvc-engine] {}", v2_msg);
             Some((Mutex::new(sess), backend))
         } else {
             eprintln!(
@@ -936,19 +1056,25 @@ impl SharedRvcRuntime {
         };
 
         let vec_v1 = if v1_path.exists() {
-            match build_ort_session(
+            match build_ort_session_with_spinning(
                 &v1_path,
                 vec_use_dml,
                 false,
                 cfg.gpu_device_id,
-                parallel_cpu_threads,
+                stage1_cpu_plan.vec_threads,
+                stage1_cpu_plan.vec_allow_spinning,
             ) {
                 Ok((sess, backend)) => {
-                    println!(
-                        "[rvc-engine] Базовый энкодер RVC v1 загружен ({}): {}",
+                    let v1_msg = format!(
+                        "CPU-сессия ContentVec v1 загружена (profile={}, backend={}, intra_op={}, allow_spinning={}): {}",
+                        stage1_cpu_plan.profile_name,
                         backend,
+                        stage1_cpu_plan.vec_threads,
+                        Stage1CpuPlan::allow_spinning_label(stage1_cpu_plan.vec_allow_spinning),
                         v1_path.display()
                     );
+                    vc_core::log_info("rvc-engine", &v1_msg);
+                    println!("[rvc-engine] {}", v1_msg);
                     Some((Mutex::new(sess), backend))
                 }
                 Err(e) => {
@@ -962,24 +1088,29 @@ impl SharedRvcRuntime {
 
         let mel = RmvpeMelExtractor::new();
         let rmvpe = if cfg.use_rmvpe && rmvpe_path.exists() {
-            match build_ort_session(
+            match build_ort_session_with_spinning(
                 &rmvpe_path,
                 f0_use_dml,
                 false,
                 cfg.gpu_device_id,
-                parallel_cpu_threads,
+                stage1_cpu_plan.rmvpe_threads,
+                stage1_cpu_plan.rmvpe_allow_spinning,
             ) {
                 Ok((mut sess, backend)) => {
                     let (dummy_mel, _, pad_t) = mel.compute_mel(&vec![0.0f32; warmup_16k]);
                     if let Ok(t) = Tensor::from_array((vec![1i64, 128, pad_t as i64], dummy_mel)) {
                         let _ = sess.run(ort::inputs!["input" => t]);
                     }
-                    println!(
-                        "[rvc-engine] Базовый F0-детектор RMVPE загружен ({}, threads={}): {}",
+                    let f0_msg = format!(
+                        "CPU-сессия RMVPE загружена (profile={}, backend={}, intra_op={}, allow_spinning={}): {}",
+                        stage1_cpu_plan.profile_name,
                         backend,
-                        parallel_cpu_threads,
+                        stage1_cpu_plan.rmvpe_threads,
+                        Stage1CpuPlan::allow_spinning_label(stage1_cpu_plan.rmvpe_allow_spinning),
                         rmvpe_path.display()
                     );
+                    vc_core::log_info("rvc-engine", &f0_msg);
+                    println!("[rvc-engine] {}", f0_msg);
                     Some((Mutex::new(sess), backend))
                 }
                 Err(e) => {
@@ -1018,6 +1149,7 @@ impl SharedRvcRuntime {
             vec_v1,
             rmvpe,
             mel,
+            stage1_cpu_plan,
             live_stats: Mutex::new(RvcLiveStats {
                 block_ms,
                 vec_backend: vec_tag,
@@ -1074,9 +1206,23 @@ impl SharedRvcRuntime {
             Some((_, b)) => format!("RMVPE ({})", b),
             None => "YIN-CPU".to_string(),
         };
+        let spin_tag = match self.stage1_cpu_plan.rmvpe_allow_spinning {
+            None => "def",
+            Some(true) => "on",
+            Some(false) => "off",
+        };
         format!(
-            "{} | block={} мс, extra={} мс, окно={} мс (mel={}→{} кадров)",
-            backend, block_ms, extra_ms, window_ms, raw_frames, padded_frames
+            "{} | block={} мс, extra={} мс, окно={} мс (mel={}→{} кадров) | S1={} ({}/{}, spin={})",
+            backend,
+            block_ms,
+            extra_ms,
+            window_ms,
+            raw_frames,
+            padded_frames,
+            self.stage1_cpu_plan.profile_name,
+            self.stage1_cpu_plan.vec_threads,
+            self.stage1_cpu_plan.rmvpe_threads,
+            spin_tag
         )
     }
 
@@ -3473,5 +3619,118 @@ mod telemetry_integration_tests {
         assert!(summary.contains("extra=100 мс"));
         assert!(summary.contains("окно=240 мс"));
         assert!(summary.contains("mel=25→32 кадров"));
+        assert!(summary.contains("S1=standard (6/6, spin=def)"));
+    }
+
+    #[test]
+    fn test_stage1_cpu_profile_defaults_to_candidate_i_and_supports_overrides() {
+        let cfg = RvcGlobalConfig {
+            cpu_threads: 8,
+            use_rmvpe: true,
+            ..RvcGlobalConfig::default()
+        };
+
+        // По умолчанию (unset) — Candidate I (6/4, allow_spinning=false)
+        let def_plan = resolve_stage1_cpu_plan(&cfg, false, false, None);
+        assert_eq!(def_plan.profile_name, "candidate_i");
+        assert_eq!(def_plan.vec_threads, 6);
+        assert_eq!(def_plan.rmvpe_threads, 4);
+        assert_eq!(def_plan.vec_allow_spinning, Some(false));
+        assert_eq!(def_plan.rmvpe_allow_spinning, Some(false));
+        assert!(!def_plan.unknown_env_value);
+        assert!(!def_plan.ignored_non_cpu_parallel);
+
+        // Пустое значение — эквивалентно unset (Candidate I)
+        let empty_plan = resolve_stage1_cpu_plan(&cfg, false, false, Some("   "));
+        assert_eq!(empty_plan, def_plan);
+
+        // Явное candidate_i — эквивалентно новому профилю по умолчанию
+        let explicit_i = resolve_stage1_cpu_plan(&cfg, false, false, Some("  CANDIDATE_I "));
+        assert_eq!(explicit_i, def_plan);
+
+        // Явный возврат к Baseline A (4/4, allow_spinning=Default)
+        let base_a = resolve_stage1_cpu_plan(&cfg, false, false, Some("  BASELINE_A "));
+        assert_eq!(base_a.profile_name, "baseline_a");
+        assert_eq!(base_a.vec_threads, 4);
+        assert_eq!(base_a.rmvpe_threads, 4);
+        assert_eq!(base_a.vec_allow_spinning, None);
+        assert_eq!(base_a.rmvpe_allow_spinning, None);
+        assert!(!base_a.unknown_env_value);
+        assert!(!base_a.ignored_non_cpu_parallel);
+
+        // Неизвестное значение — предупреждение + безопасное использование Candidate I
+        let unk = resolve_stage1_cpu_plan(&cfg, false, false, Some("candidate_x"));
+        assert_eq!(unk.profile_name, "candidate_i");
+        assert_eq!(unk.vec_threads, 6);
+        assert_eq!(unk.rmvpe_threads, 4);
+        assert_eq!(unk.vec_allow_spinning, Some(false));
+        assert_eq!(unk.rmvpe_allow_spinning, Some(false));
+        assert!(unk.unknown_env_value);
+        assert!(!unk.ignored_non_cpu_parallel);
+    }
+
+    #[test]
+    fn test_stage1_cpu_profile_does_not_affect_dml_or_yin() {
+        let cfg = RvcGlobalConfig {
+            cpu_threads: 8,
+            use_rmvpe: true,
+            ..RvcGlobalConfig::default()
+        };
+
+        // DirectML для ContentVec, RMVPE или обоих: профиль Stage 1 не применяется
+        for (vec_dml, f0_dml) in [(true, false), (false, true), (true, true)] {
+            let dml_unset = resolve_stage1_cpu_plan(&cfg, vec_dml, f0_dml, None);
+            assert_eq!(dml_unset.profile_name, "standard");
+            assert_eq!(dml_unset.vec_threads, 6);
+            assert_eq!(dml_unset.rmvpe_threads, 6);
+            assert_eq!(dml_unset.vec_allow_spinning, None);
+            assert_eq!(dml_unset.rmvpe_allow_spinning, None);
+            assert!(!dml_unset.unknown_env_value);
+            assert!(!dml_unset.ignored_non_cpu_parallel);
+
+            for known_env in ["candidate_i", "baseline_a"] {
+                let p = resolve_stage1_cpu_plan(&cfg, vec_dml, f0_dml, Some(known_env));
+                assert_eq!(p.profile_name, "standard");
+                assert_eq!(p.vec_threads, 6);
+                assert_eq!(p.rmvpe_threads, 6);
+                assert_eq!(p.vec_allow_spinning, None);
+                assert_eq!(p.rmvpe_allow_spinning, None);
+                assert!(!p.unknown_env_value);
+                assert!(p.ignored_non_cpu_parallel);
+            }
+
+            let dml_unk = resolve_stage1_cpu_plan(&cfg, vec_dml, f0_dml, Some("unknown"));
+            assert_eq!(dml_unk.profile_name, "standard");
+            assert_eq!(dml_unk.vec_threads, 6);
+            assert_eq!(dml_unk.rmvpe_threads, 6);
+            assert_eq!(dml_unk.vec_allow_spinning, None);
+            assert_eq!(dml_unk.rmvpe_allow_spinning, None);
+            assert!(dml_unk.unknown_env_value);
+            assert!(!dml_unk.ignored_non_cpu_parallel);
+        }
+
+        // YIN-режим (use_rmvpe=false): сохраняются стандартные параметры без Candidate I
+        let yin_cfg = RvcGlobalConfig {
+            cpu_threads: 8,
+            use_rmvpe: false,
+            ..RvcGlobalConfig::default()
+        };
+        let yin_def = resolve_stage1_cpu_plan(&yin_cfg, false, false, None);
+        assert_eq!(yin_def.profile_name, "standard");
+        assert_eq!(yin_def.vec_threads, 6);
+        assert_eq!(yin_def.rmvpe_threads, 6);
+        assert_eq!(yin_def.vec_allow_spinning, None);
+        assert_eq!(yin_def.rmvpe_allow_spinning, None);
+        assert!(!yin_def.unknown_env_value);
+        assert!(!yin_def.ignored_non_cpu_parallel);
+
+        let yin_i = resolve_stage1_cpu_plan(&yin_cfg, false, false, Some("candidate_i"));
+        assert_eq!(yin_i.profile_name, "standard");
+        assert_eq!(yin_i.vec_threads, 6);
+        assert_eq!(yin_i.rmvpe_threads, 6);
+        assert_eq!(yin_i.vec_allow_spinning, None);
+        assert_eq!(yin_i.rmvpe_allow_spinning, None);
+        assert!(!yin_i.unknown_env_value);
+        assert!(yin_i.ignored_non_cpu_parallel);
     }
 }
